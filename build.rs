@@ -64,7 +64,6 @@ fn main() {
                     "domain-bootstrap",
                     "hardware-bootstrap",
                     "block-adapter",
-                    "block-client",
                     "event-bootstrap",
                     "grant-bootstrap",
                     "ring-bootstrap",

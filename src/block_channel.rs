@@ -32,19 +32,15 @@ impl Channel {
     }
 
     pub fn send_frame(&self, port: u64, frame: &[u8]) {
-        if !self.try_send(port, frame) {
-            self.fail()
-        }
-    }
-
-    pub fn try_send(&self, port: u64, frame: &[u8]) -> bool {
         if frame.is_empty() || frame.len() > 512 {
-            return false;
+            self.fail()
         }
 
         // The fixed mailbox is private and outside the device DMA window.
         unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), MAILBOX, frame.len()) };
-        unsafe { invoke_raw(self.backend, SEND, port, frame.len() as u64, 0) == 0 }
+        if unsafe { invoke_raw(self.backend, SEND, port, frame.len() as u64, 0) } != 0 {
+            self.fail()
+        }
     }
 
     pub fn expect(&self, message: u8) {
