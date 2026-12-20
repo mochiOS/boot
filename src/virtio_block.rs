@@ -43,16 +43,19 @@ const COMMON_QUEUE_DEVICE: u64 = 48;
 const COMMON_CONFIG_SIZE: u64 = 56;
 
 const QUEUE_SIZE: u16 = 8;
-const DEVICE_IRQ_VECTOR: u8 = 0x42;
-const DESCRIPTOR_GPA: u64 = 0x14_0000;
+pub const CONFIG_IRQ: u8 = 0x42;
+pub const QUEUE_IRQ: u8 = 0x43;
+
+// IOVA zero is valid for a data buffer but disables a virtqueue descriptor table.
+const REQUEST_GPA: u64 = 0x14_0000;
 const AVAILABLE_GPA: u64 = 0x14_1000;
 const USED_GPA: u64 = 0x14_2000;
-const REQUEST_GPA: u64 = 0x14_3000;
+const DESCRIPTOR_GPA: u64 = 0x14_3000;
 const DATA_GPA: u64 = 0x14_4000;
 const STATUS_GPA: u64 = 0x14_5000;
 const DMA_END: u64 = STATUS_GPA + 4096;
 const TEST_SECTOR: u64 = 0;
-const TEST_MARKER: &[u8] = b"mnu virtio-blk DMA test\n";
+const TEST_MARKER: &[u8] = b"mochiOS virtio-blk DMA test\n";
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -139,6 +142,7 @@ pub fn verify(
     boot_info: &DomainBootInfo,
     requester: u16,
     resources: &[PciDeviceResource],
+    isolated: bool,
 ) -> Result<(), Error> {
     if DMA_END > boot_info.device_window_start {
         return Err(Error::InvalidConfiguration);
@@ -148,10 +152,24 @@ pub fn verify(
         return Err(Error::UnsupportedDevice);
     }
     let transport = discover_transport(boot_info, requester, resources)?;
-    prepare_queue_memory();
+    let dma_base = if isolated { REQUEST_GPA } else { 0 };
+    prepare_queue_memory(dma_base);
     reset_and_negotiate(transport.common)?;
-    let notify_offset = configure_queue(transport.common)?;
+    let notify_offset = configure_queue(transport.common, dma_base)?;
     let interrupt_before = domain_interrupt::device_count();
+    // mBoot installs masked MSI-X entries until the guest has its handler and queue.
+    if unsafe {
+        invoke(
+            boot_info.hypervisor_backend,
+            HypercallNumber::IrqMask,
+            u64::from(QUEUE_IRQ),
+            0,
+            0,
+        )
+    } != HYPERCALL_SUCCESS
+    {
+        return Err(Error::InterruptUnavailable);
+    }
     set_status_bits(transport.common, DEVICE_STATUS_DRIVER_OK)?;
     if transport.common.read_u8(COMMON_DEVICE_STATUS)? & DEVICE_STATUS_DRIVER_OK == 0 {
         return Err(Error::FeatureNegotiation);
@@ -159,7 +177,7 @@ pub fn verify(
     fence(Ordering::Release);
     notify_queue(transport, notify_offset)?;
 
-    for _ in 0..128 {
+    for _ in 0..4096 {
         if domain_interrupt::device_count() != interrupt_before {
             break;
         }
@@ -185,7 +203,7 @@ pub fn verify(
         });
     }
     fence(Ordering::Acquire);
-    validate_completion()?;
+    validate_completion(!isolated)?;
     if unsafe {
         invoke(
             boot_info.hypervisor_backend,
@@ -203,10 +221,6 @@ pub fn verify(
         return Err(Error::IoFailed);
     }
     Ok(())
-}
-
-pub const fn device_irq_vector() -> u8 {
-    DEVICE_IRQ_VECTOR
 }
 
 fn discover_transport(
@@ -323,7 +337,7 @@ fn reset_and_negotiate(common: MmioRegion) -> Result<(), Error> {
     Ok(())
 }
 
-fn configure_queue(common: MmioRegion) -> Result<u16, Error> {
+fn configure_queue(common: MmioRegion, dma_base: u64) -> Result<u16, Error> {
     common.write_u16(COMMON_MSIX_CONFIG, 0)?;
     if common.read_u16(COMMON_MSIX_CONFIG)? == u16::MAX {
         return Err(Error::InterruptUnavailable);
@@ -334,13 +348,13 @@ fn configure_queue(common: MmioRegion) -> Result<u16, Error> {
         return Err(Error::QueueUnavailable);
     }
     common.write_u16(COMMON_QUEUE_SIZE, QUEUE_SIZE)?;
-    common.write_u16(COMMON_QUEUE_MSIX_VECTOR, 0)?;
+    common.write_u16(COMMON_QUEUE_MSIX_VECTOR, 1)?;
     if common.read_u16(COMMON_QUEUE_MSIX_VECTOR)? == u16::MAX {
         return Err(Error::InterruptUnavailable);
     }
-    common.write_u64(COMMON_QUEUE_DESC, DESCRIPTOR_GPA)?;
-    common.write_u64(COMMON_QUEUE_DRIVER, AVAILABLE_GPA)?;
-    common.write_u64(COMMON_QUEUE_DEVICE, USED_GPA)?;
+    common.write_u64(COMMON_QUEUE_DESC, DESCRIPTOR_GPA - dma_base)?;
+    common.write_u64(COMMON_QUEUE_DRIVER, AVAILABLE_GPA - dma_base)?;
+    common.write_u64(COMMON_QUEUE_DEVICE, USED_GPA - dma_base)?;
     let notify_offset = common.read_u16(COMMON_QUEUE_NOTIFY_OFF)?;
     common.write_u16(COMMON_QUEUE_ENABLE, 1)?;
     if common.read_u16(COMMON_QUEUE_ENABLE)? != 1 {
@@ -349,7 +363,7 @@ fn configure_queue(common: MmioRegion) -> Result<u16, Error> {
     Ok(notify_offset)
 }
 
-fn prepare_queue_memory() {
+fn prepare_queue_memory(dma_base: u64) {
     for address in [
         DESCRIPTOR_GPA,
         AVAILABLE_GPA,
@@ -365,7 +379,7 @@ fn prepare_queue_memory() {
         write_volatile(
             descriptors,
             VirtqDescriptor {
-                address: REQUEST_GPA,
+                address: REQUEST_GPA - dma_base,
                 length: size_of::<VirtioBlockRequest>() as u32,
                 flags: VIRTQ_DESC_F_NEXT,
                 next: 1,
@@ -374,7 +388,7 @@ fn prepare_queue_memory() {
         write_volatile(
             descriptors.add(1),
             VirtqDescriptor {
-                address: DATA_GPA,
+                address: DATA_GPA - dma_base,
                 length: 512,
                 flags: VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
                 next: 2,
@@ -383,7 +397,7 @@ fn prepare_queue_memory() {
         write_volatile(
             descriptors.add(2),
             VirtqDescriptor {
-                address: STATUS_GPA,
+                address: STATUS_GPA - dma_base,
                 length: 1,
                 flags: VIRTQ_DESC_F_WRITE,
                 next: 0,
@@ -411,18 +425,20 @@ fn notify_queue(transport: Transport, queue_offset: u16) -> Result<(), Error> {
     transport.notify.write_u16(offset, 0)
 }
 
-fn validate_completion() -> Result<(), Error> {
+/// Snapshot the completed transfer after mBoot has revoked device access.
+pub fn sector() -> [u8; 512] {
+    unsafe { (DATA_GPA as *const [u8; 512]).read_volatile() }
+}
+
+fn validate_completion(check_marker: bool) -> Result<(), Error> {
     let used_index = unsafe { read_volatile((USED_GPA + 2) as *const u16) };
     let used = unsafe { read_volatile((USED_GPA + 4) as *const VirtqUsedElement) };
     let status = unsafe { read_volatile(STATUS_GPA as *const u8) };
-    if used_index != 1 || used.id != 0 || used.length < 513 || status != VIRTIO_BLK_S_OK {
+    if used_index != 1 || used.id != 0 || used.length != 513 || status != VIRTIO_BLK_S_OK {
         return Err(Error::IoFailed);
     }
-    for (index, expected) in TEST_MARKER.iter().copied().enumerate() {
-        let actual = unsafe { read_volatile((DATA_GPA as *const u8).add(index)) };
-        if actual != expected {
-            return Err(Error::UnexpectedData);
-        }
+    if check_marker && !sector().starts_with(TEST_MARKER) {
+        return Err(Error::UnexpectedData);
     }
     Ok(())
 }

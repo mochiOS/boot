@@ -44,6 +44,20 @@ test = false
 bench = false
 
 [[bin]]
+name = "block-adapter"
+path = "src/block_adapter.rs"
+required-features = ["domain-probes"]
+test = false
+bench = false
+
+[[bin]]
+name = "block-client"
+path = "src/block_client.rs"
+required-features = ["domain-probes"]
+test = false
+bench = false
+
+[[bin]]
 name = "hardware-bootstrap"
 path = "src/hardware_bootstrap.rs"
 required-features = ["domain-probes"]

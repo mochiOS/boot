@@ -10,7 +10,11 @@ pub unsafe fn invoke(
     arg1: u64,
     arg2: u64,
 ) -> u64 {
-    let mut result = number as u64;
+    unsafe { invoke_raw(backend, number as u64, arg0, arg1, arg2) }
+}
+
+pub unsafe fn invoke_raw(backend: u32, number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+    let mut result = number;
     unsafe {
         match backend {
             HYPERVISOR_BACKEND_INTEL_VMX => asm!(
