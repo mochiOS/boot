@@ -2,7 +2,8 @@ ENTRY(domain_entry)
 
 SECTIONS
 {
-    . = 0x10000;
+    /* 照会用の通信ページをカーネルのロード範囲から除外する。 */
+    . = DEFINED(__system_query) ? 0x31000 : 0x10000;
     __kernel_start = .;
 
     .text : ALIGN(4096)

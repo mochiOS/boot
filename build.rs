@@ -55,6 +55,9 @@ fn main() {
         } else {
             "domain.ld"
         };
+        if std::env::var_os("CARGO_FEATURE_SYSTEM_QUERY").is_some() {
+            println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_query=1");
+        }
         for (feature, binaries) in [
             ("SYSTEM_DOMAIN", &["mochios-system"][..]),
             ("MDRIVER_PROBE", &["mdriver-probe"][..]),

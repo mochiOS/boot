@@ -82,6 +82,7 @@ bench = false
 default = ["uefi-dep"]
 uefi-dep = ["dep:uefi"]
 system-domain = ["dep:mnu"]
+system-query = ["system-domain"]
 arm64-native = ["dep:mnu", "dep:mboot"]
 arm64-external-boot-disk = ["arm64-native"]
 mdriver-probe = []

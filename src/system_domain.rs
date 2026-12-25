@@ -14,6 +14,11 @@ use mnu_abi::hypervisor::{
 
 mod mdriver;
 
+#[cfg(all(feature = "system-query", target_arch = "x86_64"))]
+mod domain_hypercall;
+#[cfg(all(feature = "system-query", target_arch = "x86_64"))]
+mod system_query;
+
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/system_domain.rs"]
 mod native;
@@ -109,6 +114,11 @@ pub unsafe extern "sysv64" fn domain_entry(domain_info_ptr: *const DomainBootInf
     if mnu::hypervisor_guest::invoke(HypercallNumber::Ready, 0, 0, 0) != HYPERCALL_SUCCESS {
         halt()
     }
+    #[cfg(feature = "system-query")]
+    if !system_query::check(domain_info.hypervisor_backend) {
+        halt()
+    }
+
     if mnu::platform::install(&mdriver::PLATFORM_OPS).is_err() {
         halt()
     }
