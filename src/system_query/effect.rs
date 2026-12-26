@@ -78,25 +78,40 @@ impl Session {
             && self.retire(QUERY, 3)
     }
 
+    fn verify_private_version(&mut self) -> bool {
+        let fresh = request(QUERY, 5, READ, b"get", 0);
+        let denied = [0x83, 0, 1, 0x86, 0x82, QUERY, 1, 5, 0, 2, 1, NULL];
+
+        // 旧版の再送と、非公開版への新規要求を区別する。再公開後も拒否記録は変わらない。
+        self.read(4, 8)
+            && self.change(7, WRITE, b"set", 15, true)
+            && self.read(4, NULL)
+            && self.retire(QUERY, 4)
+            && self.send(SUBMIT, &fresh, &denied)
+            && self.change(8, WRITE, b"set", 8, true)
+            && self.send(SUBMIT, &fresh, &denied)
+            && self.retire(QUERY, 5)
+    }
+
     fn verify_stop(&mut self) -> bool {
         let stopped = [0x83, 0, 2, 0x82, 0x82, 0x18, 24, 1, 2];
-        let update = request(EFFECT, 7, WRITE, b"set", 9);
+        let update = request(EFFECT, 9, WRITE, b"set", 9);
 
         // 変更を止めても独立した照会は最終確定値を取得できる。
         self.send(STOP, &[0x81, 0x82, WRITE, 1], &stopped)
             && self.send(SUBMIT, &update, &[0x83, 1, 0, NULL])
-            && self.read(4, 8)
+            && self.read(6, 8)
     }
 
     fn verify_both_closed(&mut self) -> bool {
         let stopped = [0x83, 0, 2, 0x82, 0x82, 20, 1, 2];
-        let fresh = request(QUERY, 5, READ, b"get", 0);
+        let fresh = request(QUERY, 7, READ, b"get", 0);
 
         // 旧要求に残る2回目の返却枠も、新しい要求も利用できない。
         self.send(STOP, &[0x81, 0x82, READ, 1], &stopped)
             && self.send(CONTROL_STATUS, &[0x81, 0x82, 20, 1], &stopped)
-            && self.read(4, NULL)
-            && self.retire(QUERY, 4)
+            && self.read(6, NULL)
+            && self.retire(QUERY, 6)
             && self.send(SUBMIT, &fresh, &[0x83, 1, 0, NULL])
     }
 }
@@ -106,6 +121,7 @@ pub(super) fn verify(backend: u32) -> bool {
     let mut session = Session { backend, sequence: 1 };
     session.verify_update()
         && session.verify_denials()
+        && session.verify_private_version()
         && session.verify_stop()
         && session.verify_both_closed()
         && report(b"IPM signed effect verified\n")
