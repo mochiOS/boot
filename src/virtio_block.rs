@@ -102,6 +102,7 @@ struct Transport {
     common: MmioRegion,
     notify: MmioRegion,
     notify_multiplier: u32,
+    capacity: Option<MmioRegion>,
 }
 
 #[repr(C)]
@@ -154,7 +155,7 @@ pub fn verify(
     let transport = discover_transport(boot_info, requester, resources)?;
     let dma_base = if isolated { REQUEST_GPA } else { 0 };
     prepare_queue_memory(dma_base);
-    reset_and_negotiate(transport.common)?;
+    reset_and_negotiate(transport.common, false)?;
     let notify_offset = configure_queue(transport.common, dma_base)?;
     let interrupt_before = domain_interrupt::device_count();
     // mBoot installs masked MSI-X entries until the guest has its handler and queue.
@@ -235,6 +236,7 @@ fn discover_transport(
     let mut visited = 0_u64;
     let mut common = None;
     let mut notify = None;
+    let mut capacity = None;
     let mut notify_multiplier = 0;
     while capability >= 0x40 {
         let visited_bit = 1_u64 << (capability / 4);
@@ -261,6 +263,7 @@ fn discover_transport(
                     }
                     common = Some(region);
                 }
+                4 if length >= 8 => capacity = Some(capability_region(resources, bar, offset, length)?),
                 VIRTIO_PCI_CAP_NOTIFY_CFG if capability_length >= 20 => {
                     let region = capability_region(resources, bar, offset, length)?;
                     notify_multiplier =
@@ -281,6 +284,7 @@ fn discover_transport(
         common,
         notify,
         notify_multiplier,
+        capacity,
     })
 }
 
@@ -309,7 +313,7 @@ fn capability_region(
     })
 }
 
-fn reset_and_negotiate(common: MmioRegion) -> Result<(), Error> {
+fn reset_and_negotiate(common: MmioRegion, persistent: bool) -> Result<(), Error> {
     common.write_u8(COMMON_DEVICE_STATUS, 0)?;
     if common.read_u8(COMMON_DEVICE_STATUS)? != 0 {
         return Err(Error::FeatureNegotiation);
@@ -326,8 +330,19 @@ fn reset_and_negotiate(common: MmioRegion) -> Result<(), Error> {
     if common.read_u32(COMMON_DEVICE_FEATURE)? & REQUIRED_FEATURES_HIGH != REQUIRED_FEATURES_HIGH {
         return Err(Error::FeatureNegotiation);
     }
+    let low = if persistent {
+        const READ_ONLY: u32 = 1 << 5;
+        const FLUSH: u32 = 1 << 9;
+        common.write_u32(COMMON_DEVICE_FEATURE_SELECT, 0)?;
+        if common.read_u32(COMMON_DEVICE_FEATURE)? & (READ_ONLY | FLUSH) != FLUSH {
+            return Err(Error::FeatureNegotiation);
+        }
+        FLUSH
+    } else {
+        0
+    };
     common.write_u32(COMMON_DRIVER_FEATURE_SELECT, 0)?;
-    common.write_u32(COMMON_DRIVER_FEATURE, 0)?;
+    common.write_u32(COMMON_DRIVER_FEATURE, low)?;
     common.write_u32(COMMON_DRIVER_FEATURE_SELECT, 1)?;
     common.write_u32(COMMON_DRIVER_FEATURE, REQUIRED_FEATURES_HIGH)?;
     set_status_bits(common, DEVICE_STATUS_FEATURES_OK)?;
@@ -508,3 +523,7 @@ impl MmioRegion {
         self.write_u32(offset + 4, (value >> 32) as u32)
     }
 }
+
+#[path = "data_queue.rs"]
+mod data_queue;
+pub use data_queue::serve;

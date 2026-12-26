@@ -1,0 +1,74 @@
+//! System 専用の読み取り位置。入力 VM の共有ページには書き戻さない。
+
+use crate::domain_hypercall::invoke_raw;
+use mnu::platform::DeviceControlResponse;
+use mnu_abi::hypervisor::{
+    DomainBootInfo, DOMAIN_FEATURE_FRAMEBUFFER, HYPERCALL_INVALID_ARGUMENT, HYPERCALL_UNSUPPORTED,
+};
+use mochios_mdriver_protocol::control::{
+    MDRIVER_CONTROL_STATUS_BAD_STATE, MDRIVER_CONTROL_STATUS_END,
+    MDRIVER_CONTROL_STATUS_OK, MDRIVER_CONTROL_STATUS_UNSUPPORTED_OPERATION,
+};
+use mochios_mdriver_protocol::input::{Page, Read};
+use spin::mutex::Mutex;
+
+const DESCRIBE: u64 = 0x4541_0127;
+
+// 起動時に一度だけ登録し、device.input の権限確認後に読み取り位置を進める。
+static CHANNEL: Mutex<Option<(&'static Page, u64)>> = Mutex::new(None);
+
+pub fn attach(info: &DomainBootInfo) -> bool {
+    let address = unsafe { invoke_raw(info.hypervisor_backend, DESCRIBE, 0, 0, 0) };
+    if matches!(address, HYPERCALL_UNSUPPORTED | HYPERCALL_INVALID_ARGUMENT) {
+        return true;
+    }
+    if !valid_page(info, address) {
+        return false;
+    }
+
+    let mut channel = CHANNEL.lock();
+    if channel.is_some() {
+        return false;
+    }
+
+    // mBoot がこのページを恒等配置し、System 停止まで読み取り専用に維持する。
+    let page = unsafe { &*(address as *const Page) };
+    *channel = Some((page, 0));
+    true
+}
+
+fn valid_page(info: &DomainBootInfo, address: u64) -> bool {
+    const BYTES: u64 = core::mem::size_of::<Page>() as u64;
+
+    // 共有画面の直後に 1 ページだけ割り当てる。起動時の恒等配置は先頭 1 GiB。
+    let Some(end) = address.checked_add(BYTES) else {
+        return false;
+    };
+    let Some(limit) = info.device_window_start.checked_add(info.device_window_size) else {
+        return false;
+    };
+
+    info.feature_flags & DOMAIN_FEATURE_FRAMEBUFFER != 0
+        && info.framebuffer_size != 0
+        && info.framebuffer_addr == info.device_window_start
+        && info.framebuffer_addr.checked_add(info.framebuffer_size) == Some(address)
+        && address >= info.memory_size
+        && address & (BYTES - 1) == 0
+        && end <= limit
+        && end <= 1 << 30
+}
+
+pub fn attached() -> bool {
+    CHANNEL.lock().is_some()
+}
+
+pub fn read() -> DeviceControlResponse {
+    let mut channel = CHANNEL.lock();
+    let (status, values) = match channel.as_mut().map(|(page, cursor)| page.read(cursor)) {
+        None => (MDRIVER_CONTROL_STATUS_UNSUPPORTED_OPERATION, [0; 4]),
+        Some(Read::Empty) => (MDRIVER_CONTROL_STATUS_END, [0; 4]),
+        Some(Read::Lost) => (MDRIVER_CONTROL_STATUS_BAD_STATE, [0; 4]),
+        Some(Read::Event(data)) => (MDRIVER_CONTROL_STATUS_OK, data),
+    };
+    DeviceControlResponse { status, device_id: 0, values }
+}

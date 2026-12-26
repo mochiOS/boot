@@ -13,9 +13,13 @@ use mnu_abi::hypervisor::{
 };
 
 mod mdriver;
+#[cfg(target_arch = "x86_64")]
+mod input_page;
 
-#[cfg(all(feature = "system-query", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 mod domain_hypercall;
+#[cfg(target_arch = "x86_64")]
+mod system_code;
 #[cfg(all(feature = "system-query", target_arch = "x86_64"))]
 mod system_query;
 
@@ -70,10 +74,14 @@ pub unsafe extern "sysv64" fn domain_entry(domain_info_ptr: *const DomainBootInf
         halt()
     }
 
+    let Some(usable_end) = system_code::prepare(domain_info, kernel_reserved_end) else {
+        halt()
+    };
+
     unsafe {
         MEMORY_MAP[0].len = kernel_reserved_end;
         MEMORY_MAP[1].start = kernel_reserved_end;
-        MEMORY_MAP[1].len = domain_info.boot_module_start - kernel_reserved_end;
+        MEMORY_MAP[1].len = usable_end - kernel_reserved_end;
         KERNEL_BOOT_INFO.feature_flags = BOOT_FEATURE_INITFS | BOOT_FEATURE_HYPERVISOR_DOMAIN;
         KERNEL_BOOT_INFO.physical_memory_offset = 0;
         KERNEL_BOOT_INFO.memory_map_addr = core::ptr::addr_of!(MEMORY_MAP) as u64;
@@ -116,6 +124,10 @@ pub unsafe extern "sysv64" fn domain_entry(domain_info_ptr: *const DomainBootInf
     }
     #[cfg(feature = "system-query")]
     if !system_query::check(domain_info.hypervisor_backend) {
+        halt()
+    }
+
+    if !input_page::attach(domain_info) {
         halt()
     }
 

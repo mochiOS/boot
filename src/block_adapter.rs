@@ -20,6 +20,12 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
         halt_forever()
     };
     let channel = Channel::new(boot_info, DOMAIN_ROLE_HARDWARE, 2, 15);
+    // Data の専用構成だけが、IPM の許可後にここへ入場できる。
+    let mode = unsafe { domain_hypercall::invoke_raw(boot_info.hypervisor_backend, 0x4541_0122, 0, 0, 0) };
+    if mode == 0 {
+        device_bootstrap::run_data(boot_info);
+        channel.fail()
+    }
     channel.expect(READ);
     device_bootstrap::run(boot_info, true);
     channel.send(COMPLETED);

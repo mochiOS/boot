@@ -1341,6 +1341,16 @@ fn platform_device_control(
     device_id: u32,
     arguments: [u64; 4],
 ) -> Result<mnu::platform::DeviceControlResponse, mnu::platform::PlatformError> {
+    #[cfg(target_arch = "x86_64")]
+    if authority == "device.input" && device_id == 0 && arguments == [0; 4] {
+        if operation == mochios_mdriver_protocol::input::READ_EVENTS {
+            return Ok(crate::input_page::read());
+        }
+        if crate::input_page::attached() {
+            return Err(mnu::platform::PlatformError::Unsupported);
+        }
+    }
+
     (match authority {
         "device.storage" => storage_control(operation, device_id, arguments),
         "device.input"

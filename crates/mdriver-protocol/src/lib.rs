@@ -2,6 +2,8 @@
 
 pub mod block;
 pub mod control;
+#[cfg(target_has_atomic = "64")]
+pub mod input;
 
 pub const CONTROL_PORT: u32 = 1;
 pub const CONTROL_IRQ_PORT: u32 = 2;

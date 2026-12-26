@@ -13,6 +13,15 @@ use mnu_abi::hypervisor::{
 static VIRTIO_SUCCESS_MESSAGE: &[u8] = b"virtio-blk DMA and MSI-X IRQ verified\n";
 
 pub fn run(boot_info: &DomainBootInfo, isolated: bool) {
+    initialize(boot_info, isolated, false)
+}
+
+#[allow(dead_code)]
+pub fn run_data(boot_info: &DomainBootInfo) {
+    initialize(boot_info, true, true)
+}
+
+fn initialize(boot_info: &DomainBootInfo, isolated: bool, data: bool) {
     let mut verified = false;
     let required_features = DOMAIN_FEATURE_DEVICE_QUERY
         | DOMAIN_FEATURE_DEVICE_OWNERSHIP
@@ -158,6 +167,13 @@ pub fn run(boot_info: &DomainBootInfo, isolated: bool) {
                 initialization_failed(boot_info)
             }
             if virtio_block::is_virtio_block(identity) {
+                if data {
+                    let result = virtio_block::serve(boot_info, claimed.requester, &resources[..resource_count]);
+                    if let Err(error) = result {
+                        console_write(boot_info, error.message());
+                    }
+                    initialization_failed(boot_info)
+                }
                 if let Err(error) = virtio_block::verify(
                     boot_info,
                     claimed.requester,
