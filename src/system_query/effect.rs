@@ -93,6 +93,17 @@ impl Session {
             && self.retire(QUERY, 5)
     }
 
+    fn verify_position_fault(&mut self) -> bool {
+        // 対象は1件だけ。範囲外の取得は評価エラーとして固定し、本文を返さない。
+        let mut invalid = request(QUERY, 6, READ, b"get", 0);
+        invalid[34] = 1;
+        let failed = [0x83, 0, 1, 0x86, 0x82, QUERY, 1, 6, 0, 2, 4, NULL];
+
+        self.send(SUBMIT, &invalid, &failed)
+            && self.send(SUBMIT, &invalid, &failed)
+            && self.retire(QUERY, 6)
+    }
+
     fn verify_stop(&mut self) -> bool {
         let stopped = [0x83, 0, 2, 0x82, 0x82, 0x18, 24, 1, 2];
         let update = request(EFFECT, 9, WRITE, b"set", 9);
@@ -100,18 +111,18 @@ impl Session {
         // 変更を止めても独立した照会は最終確定値を取得できる。
         self.send(STOP, &[0x81, 0x82, WRITE, 1], &stopped)
             && self.send(SUBMIT, &update, &[0x83, 1, 0, NULL])
-            && self.read(6, 8)
+            && self.read(7, 8)
     }
 
     fn verify_both_closed(&mut self) -> bool {
         let stopped = [0x83, 0, 2, 0x82, 0x82, 20, 1, 2];
-        let fresh = request(QUERY, 7, READ, b"get", 0);
+        let fresh = request(QUERY, 8, READ, b"get", 0);
 
         // 旧要求に残る2回目の返却枠も、新しい要求も利用できない。
         self.send(STOP, &[0x81, 0x82, READ, 1], &stopped)
             && self.send(CONTROL_STATUS, &[0x81, 0x82, 20, 1], &stopped)
-            && self.read(6, NULL)
-            && self.retire(QUERY, 6)
+            && self.read(7, NULL)
+            && self.retire(QUERY, 7)
             && self.send(SUBMIT, &fresh, &[0x83, 1, 0, NULL])
     }
 }
@@ -122,6 +133,7 @@ pub(super) fn verify(backend: u32) -> bool {
     session.verify_update()
         && session.verify_denials()
         && session.verify_private_version()
+        && session.verify_position_fault()
         && session.verify_stop()
         && session.verify_both_closed()
         && report(b"IPM signed effect verified\n")
