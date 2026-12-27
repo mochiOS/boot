@@ -138,14 +138,14 @@ const DT_RELAENT: i64 = 9;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const PAGE_SIZE: u64 = 0x1000;
 const AP_TRAMPOLINE_BYTES: usize = 0x1000;
-const AP_TRAMPOLINE_LIMIT: u64 = 0x100000;
+const REAL_MODE_LIMIT: u64 = 0x100000;
 
 #[inline]
 fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
-unsafe fn allocate_ap_trampoline(bt: &BootServices) -> Option<u64> {
+unsafe fn allocate_low_page(bt: &BootServices) -> Option<u64> {
     let mmap = bt.memory_map(UefiMemType::LOADER_DATA).ok()?;
     let mut candidate = None;
 
@@ -153,10 +153,10 @@ unsafe fn allocate_ap_trampoline(bt: &BootServices) -> Option<u64> {
         if desc.ty != UefiMemType::CONVENTIONAL {
             continue;
         }
-        let region_start = align_up(desc.phys_start, PAGE_SIZE);
+        let region_start = align_up(desc.phys_start, PAGE_SIZE).max(PAGE_SIZE);
         let region_end = core::cmp::min(
             desc.phys_start + desc.page_count * PAGE_SIZE,
-            AP_TRAMPOLINE_LIMIT,
+            REAL_MODE_LIMIT,
         );
         if region_end <= region_start || region_end - region_start < PAGE_SIZE {
             continue;
@@ -1198,7 +1198,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let bt = system_table.boot_services();
         unsafe {
             populate_cpu_info(bt);
-            let trampoline_addr = allocate_ap_trampoline(bt).unwrap_or(0);
+            let trampoline_addr = allocate_low_page(bt).unwrap_or(0);
             let trampoline_size = if trampoline_addr != 0 {
                 AP_TRAMPOLINE_BYTES
             } else {
@@ -1218,6 +1218,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             println!("after AP trampoline");
         }
     }
+
+    // Reserve independently of AP startup. Unused loader pages are reclaimed
+    // by the kernel if the final ACPI map has no usable S3 handoff.
+    let resume_page = unsafe { allocate_low_page(system_table.boot_services()) };
 
     // Boot servicesを終了してメモリマップを取得
     if let Some(animation) = loading_animation.take() {
@@ -1317,13 +1321,31 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         BOOT_INFO.smp_handoff_addr = addr_of_mut!(SMP_HANDOFF) as u64;
         BOOT_INFO.smp_handoff_size = core::mem::size_of::<SmpHandoff>() as u32;
         BOOT_INFO.feature_flags = BOOT_FEATURE_SMP;
-        if let Some(registers) = power.filter(|p| p.sleep.is_some() || p.reset.is_some()) {
+        let suspend = power.as_ref().and_then(|p| p.suspend.as_ref());
+        if let Some(registers) = power.as_ref().filter(|p| p.sleep.is_some() || p.reset.is_some()) {
             let (reset_port, reset_value) = registers.reset.unwrap_or_default();
             let (sleep_port, sleep_type) = registers.sleep.unwrap_or_default();
             BOOT_INFO.power = mnu_abi::boot::PlatformPower {
                 reset_port, reset_value, sleep_port, sleep_type,
             };
             BOOT_INFO.feature_flags |= mnu_abi::boot::BOOT_FEATURE_PLATFORM_POWER;
+        }
+        if let (Some(page), Some(s3)) = (resume_page, suspend) {
+            use mnu_abi::boot::{resume::Resume, BOOT_FEATURE_RESUME_PAGE};
+            let info = &mut *addr_of_mut!(BOOT_INFO);
+            info._reserved2 = page as u32;
+            info.feature_flags |= BOOT_FEATURE_RESUME_PAGE;
+            let map = core::slice::from_raw_parts(core::ptr::addr_of!(MEMORY_MAP).cast(), map_count);
+            let descriptor = Resume::new(page as u32, s3.facs, s3.sleep_type);
+            if descriptor.valid(info, map) {
+                // The loader owns this page. Leave the firmware wake vector untouched.
+                core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE as usize);
+                core::ptr::write((page + Resume::OFFSET) as *mut Resume, descriptor);
+                println!("S3 resume page reserved at {:#x}", page);
+            } else {
+                info.feature_flags &= !BOOT_FEATURE_RESUME_PAGE;
+                info._reserved2 = 0;
+            }
         }
         if ab_layout {
             BOOT_INFO.feature_flags |= BOOT_FEATURE_SYSTEM_SLOT;
