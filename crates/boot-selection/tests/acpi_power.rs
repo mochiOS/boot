@@ -46,10 +46,14 @@ fn firmware(aml: &[u8]) -> Vec<u8> {
 }
 
 fn parse(data: &[u8]) -> Option<Registers> {
-    discover(RSDP as u64, |addr, len| {
-        let start = usize::try_from(addr).ok()?;
-        data.get(start..start.checked_add(len)?)
-    })
+    discover(
+        RSDP as u64,
+        |addr, len| {
+            let start = usize::try_from(addr).ok()?;
+            data.get(start..start.checked_add(len)?)
+        },
+        |a, n| a == FACS as u64 && n == 64,
+    )
 }
 
 #[test]
@@ -143,4 +147,86 @@ fn root_scope_accepts_fixed_regions_but_never_evaluates_offsets() {
         let aml = [bad, NAME].concat();
         assert_eq!(parse(&firmware(&aml)).unwrap().sleep, None);
     }
+}
+
+const S3: &[u8] = b"\x08_S3_\x12\x06\x04\x01\x01\x00\x00";
+const FACS: usize = 0x400;
+
+fn with_facs(aml: &[u8], extended: bool) -> Vec<u8> {
+    let mut data = firmware(aml);
+    data.resize(FACS + 64, 0);
+    let fadt = &mut data[FADT..FADT + 244];
+    if extended {
+        fadt[132..140].copy_from_slice(&(FACS as u64).to_le_bytes());
+    } else {
+        fadt[36..40].copy_from_slice(&(FACS as u32).to_le_bytes());
+    }
+    checksum(fadt, 9);
+    data[FACS..FACS + 4].copy_from_slice(b"FACS");
+    data[FACS + 4] = 64;
+    data
+}
+
+#[test]
+fn independent_sleep_types_require_preserved_firmware_storage() {
+    for extended in [false, true] {
+        let aml = [S3, NAME].concat();
+        let data = with_facs(&aml, extended);
+        let power = parse(&data).unwrap();
+        assert_eq!(power.sleep, Some((0x842, 0)));
+        let suspend = power.suspend.unwrap();
+        assert_eq!(
+            (suspend.port, suspend.sleep_type, suspend.facs),
+            (0x842, 1, FACS as u64)
+        );
+        let denied = discover(
+            RSDP as u64,
+            |a, n| data.get(a as usize..a as usize + n),
+            |_, _| false,
+        )
+        .unwrap();
+        assert_eq!(denied.suspend, None);
+        assert_eq!(denied.sleep, power.sleep);
+        for end in FACS..data.len() {
+            assert_eq!(parse(&data[..end]).unwrap().suspend, None);
+        }
+        for (offset, value) in [(0, 0), (4, 63), (4, 65)] {
+            let mut broken = data.clone();
+            broken[FACS + offset] = value;
+            assert_eq!(parse(&broken).unwrap().suspend, None);
+        }
+    }
+}
+
+#[test]
+fn suspend_is_not_inferred_from_shutdown_or_ambiguous_aml() {
+    for aml in [
+        NAME.to_vec(),
+        [S3, S3, NAME].concat(),
+        [b"\x08_S3_\x12\x06\x04\x00\x00\x00\x00".as_slice(), NAME].concat(),
+        [b"\x10\x11_SB_".as_slice(), S3, NAME].concat(),
+    ] {
+        let power = parse(&with_facs(&aml, false)).unwrap();
+        assert_eq!(power.suspend, None);
+        assert_eq!(power.sleep, Some((0x842, 0)));
+    }
+    let ambiguous = with_facs(&[S3, NAME, NAME].concat(), false);
+    let power = parse(&ambiguous).unwrap();
+    assert_eq!((power.sleep, power.suspend), (None, None));
+    let mut data = with_facs(&[S3, NAME].concat(), true);
+    data[FADT + 132] = 1;
+    checksum(&mut data[FADT..FADT + 244], 9);
+    assert_eq!(parse(&data).unwrap().suspend, None);
+}
+
+#[test]
+fn low_power_idle_is_independent_of_fixed_registers() {
+    let mut data = firmware(NAME);
+    let fadt = &mut data[FADT..FADT + 244];
+    fadt[112..116].copy_from_slice(&((1u32 << 21) | (1 << 20)).to_le_bytes());
+    checksum(fadt, 9);
+    let power = parse(&data).unwrap();
+    assert!(power.low_power_s0);
+    assert_eq!((power.suspend, power.sleep, power.reset), (None, None, None));
+    assert!(!parse(&firmware(NAME)).unwrap().low_power_s0);
 }

@@ -1235,24 +1235,29 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     println!("boot service exit");
 
+    let acpi_region = |address: u64, length: usize| {
+        let end = address.checked_add(length as u64)?;
+        if address == 0 || end > (1u64 << 47) {
+            return None;
+        }
+        memory_map_iter.entries().find(|entry| {
+            matches!(entry.ty, UefiMemType::ACPI_RECLAIM | UefiMemType::ACPI_NON_VOLATILE)
+                && address >= entry.phys_start
+                && entry.page_count.checked_mul(4096)
+                    .and_then(|size| entry.phys_start.checked_add(size))
+                    .is_some_and(|limit| end <= limit)
+        }).map(|entry| entry.ty)
+    };
     let power = rsdp.and_then(|root| {
         acpi_power::discover(root, |address, length| {
-            let end = address.checked_add(length as u64)?;
-            if address == 0 || end > (1u64 << 47) || !memory_map_iter.entries().any(|entry| {
-                matches!(entry.ty, UefiMemType::ACPI_RECLAIM | UefiMemType::ACPI_NON_VOLATILE)
-                    && address >= entry.phys_start
-                    && entry.page_count.checked_mul(4096)
-                        .and_then(|size| entry.phys_start.checked_add(size))
-                        .is_some_and(|limit| end <= limit)
-            }) {
-                return None;
-            }
-            // SAFETY: before entering mnu, firmware still maps physical RAM
-            // identically. Every bounded read, including the complete table,
-            // fits one ACPI memory region; no pages have been reclaimed.
+            acpi_region(address, length)?;
+            // SAFETY: firmware still maps the checked ACPI region identically.
             Some(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
-        })
+        }, |address, length| acpi_region(address, length) == Some(UefiMemType::ACPI_NON_VOLATILE))
     });
+    println!("ACPI firmware: S3 with FACS={} low-power S0={} resume path disabled",
+        power.as_ref().is_some_and(|p| p.suspend.is_some()),
+        power.as_ref().is_some_and(|p| p.low_power_s0));
     println!("ACPI power: reset={} sleep={}",
         power.as_ref().is_some_and(|p| p.reset.is_some()),
         power.as_ref().is_some_and(|p| p.sleep.is_some()));
@@ -1312,7 +1317,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         BOOT_INFO.smp_handoff_addr = addr_of_mut!(SMP_HANDOFF) as u64;
         BOOT_INFO.smp_handoff_size = core::mem::size_of::<SmpHandoff>() as u32;
         BOOT_INFO.feature_flags = BOOT_FEATURE_SMP;
-        if let Some(registers) = power {
+        if let Some(registers) = power.filter(|p| p.sleep.is_some() || p.reset.is_some()) {
             let (reset_port, reset_value) = registers.reset.unwrap_or_default();
             let (sleep_port, sleep_type) = registers.sleep.unwrap_or_default();
             BOOT_INFO.power = mnu_abi::boot::PlatformPower {
