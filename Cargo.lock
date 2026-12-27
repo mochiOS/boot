@@ -719,18 +719,6 @@ name = "plugkit"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mboot-protocol"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "libc"
-version = "0.2.190"
-
-[[patch.unused]]
-name = "mochios-fonts"
-version = "0.1.0"
-
-[[patch.unused]]
 name = "mochi-user-newlib-runtime"
 version = "0.1.0"
 
@@ -855,18 +843,6 @@ name = "ext4plus"
 version = "0.1.0-rc.2"
 
 [[patch.unused]]
-name = "libc"
-version = "0.2.190"
-
-[[patch.unused]]
-name = "viewkit"
-version = "2.0.0"
-
-[[patch.unused]]
-name = "viewkit"
-version = "2.0.0"
-
-[[patch.unused]]
 name = "mochios-appcore"
 version = "0.1.0"
 
@@ -880,4 +856,28 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-linker-driver"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "libc"
+version = "0.2.190"
+
+[[patch.unused]]
+name = "viewkit"
+version = "2.0.0"
+
+[[patch.unused]]
+name = "libc"
+version = "0.2.190"
+
+[[patch.unused]]
+name = "mochios-fonts"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "viewkit"
+version = "2.0.0"
+
+[[patch.unused]]
+name = "mboot-protocol"
 version = "0.1.0"

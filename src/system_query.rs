@@ -8,6 +8,52 @@ const RECEIVE: u64 = 0x4541_0101;
 const PREFIX: usize = 16;
 const HEADER: usize = 24;
 
+const QUERY: u8 = 21;
+const STATUS: u8 = 2;
+const EMPTY: &[u8] = &[0x83, 1, 0, 0xf6];
+
+// 起動時の操作と試験の最長要求は、二つの世代が各 9 バイトの場合も 58 バイト。
+struct Body {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Body {
+    fn new(prefix: &[u8]) -> Self {
+        Self { bytes: [0; 64], len: 0 }.append(prefix)
+    }
+
+    fn append(mut self, bytes: &[u8]) -> Self {
+        let end = self.len + bytes.len();
+        self.bytes[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        self
+    }
+
+    // CBOR の符号なし整数は、値を表せる最短の幅で送る。
+    fn number(self, value: u64) -> Self {
+        match value {
+            0..=23 => self.append(&[value as u8]),
+            24..=255 => self.append(&[0x18, value as u8]),
+            256..=65535 => self.append(&[0x19]).append(&(value as u16).to_be_bytes()),
+            65536..=4294967295 => self.append(&[0x1a]).append(&(value as u32).to_be_bytes()),
+            _ => self.append(&[0x1b]).append(&value.to_be_bytes()),
+        }
+    }
+
+    fn reference(self, id: u8, generation: u64) -> Self {
+        self.append(&[0x82]).number(id.into()).number(generation)
+    }
+}
+
+impl core::ops::Deref for Body {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 fn header(kind: u8, size: u8, sequence: u8) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..4].copy_from_slice(b"EA01");
@@ -25,6 +71,10 @@ struct Channel {
 }
 
 impl Channel {
+    fn epoch(self) -> u64 {
+        u64::from_le_bytes(self.session[8..].try_into().unwrap())
+    }
+
     fn send(self, kind: u8, sequence: u8, payload: &[u8]) -> Option<u64> {
         let size = u8::try_from(payload.len()).ok()?;
         if HEADER + payload.len() > 128 {
@@ -77,15 +127,14 @@ fn exchange(channel: Channel, kind: u8, sequence: u8, payload: &[u8], expected: 
 
 // 通常起動では未使用の記録だけを照会し、署名済み照会の返却枠を消費しない。
 pub fn check(backend: u32) -> bool {
-    const STATUS: [u8; 6] = [0x83, 0x82, 21, 1, 1, 0xf4];
-    const EMPTY: [u8; 4] = [0x83, 1, 0, 0xf6];
     // 初回の送信でページを上書きする前に、mBoot が渡した起動時の値を固定する。
     let session = unsafe { MAILBOX.cast::<[u8; PREFIX]>().read_volatile() };
     if session[..8] != 1u64.to_le_bytes() || session[8..] == [0; 8] {
         return false;
     }
     let channel = Channel { backend, session };
-    if !exchange(channel, 2, 1, &STATUS, &EMPTY) {
+    let status = Body::new(&[0x83]).reference(QUERY, channel.epoch()).append(&[1, 0xf4]);
+    if !exchange(channel, STATUS, 1, &status, EMPTY) {
         return false;
     }
 
@@ -108,48 +157,114 @@ fn report(message: &[u8]) -> bool {
     ) == HYPERCALL_SUCCESS
 }
 
+#[cfg(any(feature = "system-query-test", feature = "system-effect-test"))]
+mod operations {
+    use super::{exchange, report, Body, Channel, EMPTY};
+
+    pub(super) const SUBMIT: u8 = 1;
+    pub(super) const STOP: u8 = 3;
+    pub(super) const CONTROL_STATUS: u8 = 4;
+    const ACK: u8 = 7;
+    pub(super) const READ: u8 = 19;
+    pub(super) const NULL: u8 = 0xf6;
+
+    pub(super) struct Session {
+        channel: Channel,
+        pub epoch: u64,
+        sequence: u8,
+    }
+
+    impl Session {
+        pub fn new(channel: Channel) -> Self {
+            // 通番 1 は起動時の STATUS で使用済み。
+            Self { channel, epoch: channel.epoch(), sequence: 1 }
+        }
+
+        pub fn send(&mut self, kind: u8, payload: &[u8], expected: &[u8]) -> bool {
+            self.sequence += 1;
+            exchange(self.channel, kind, self.sequence, payload, expected)
+        }
+
+        pub fn retire(&mut self, scope: u8, serial: u8) -> bool {
+            let ack = Body::new(&[0x82]).reference(scope, self.epoch).append(&[serial]);
+            self.send(ACK, &ack, &[0x83, 0, 3, 0])
+        }
+
+        pub fn reply(&self, scope: u8, serial: u8, result: &[u8; 4]) -> Body {
+            Body::new(&[0x83, 0, 1, 0x86]).reference(scope, self.epoch).append(&[serial]).append(result)
+        }
+
+        pub fn request(&self, scope: u8, serial: u8, authority: u8, name: &[u8], args: [u8; 2]) -> Body {
+            submit((scope, self.epoch), serial, (authority, self.epoch), name, args)
+        }
+
+        pub fn reject_stale(&mut self, scope: u8, authority: u8, name: &[u8], args: [u8; 2]) -> bool {
+            // 外側の起動番号を保ったまま、本文中の参照だけを一つずつ旧世代にする。
+            let old = (self.epoch ^ (1 << 32)).max(1);
+            let stale_scope = submit((scope, old), 1, (authority, self.epoch), name, args);
+            let stale_auth = submit((scope, self.epoch), 1, (authority, old), name, args);
+            let control = authority + 1;
+            let stale_status = Body::new(&[0x81]).reference(control, old);
+            let stale_stop = Body::new(&[0x81]).reference(authority, old);
+
+            self.send(SUBMIT, &stale_scope, EMPTY)
+                && self.send(SUBMIT, &stale_auth, EMPTY)
+                && self.send(STOP, &stale_stop, EMPTY)
+                && self.send(CONTROL_STATUS, &stale_status, EMPTY)
+                && report(b"IPM stale references rejected\n")
+        }
+    }
+
+    fn submit(scope: (u8, u64), serial: u8, authority: (u8, u64), name: &[u8], args: [u8; 2]) -> Body {
+        // 操作名は固定の短い文字列。主体と返信先には mBoot のドメイン世代を用いる。
+        assert!(name.len() < 24);
+        Body::new(&[0x8a])
+            .reference(scope.0, scope.1)
+            .append(&[serial, 0, 0x60 + name.len() as u8])
+            .append(name)
+            .append(&[1])
+            .reference(1, 1)
+            .reference(authority.0, authority.1)
+            .append(&[NULL])
+            .reference(1, 1)
+            .append(&[0x82])
+            .append(&args)
+    }
+}
+
 #[cfg(feature = "system-effect-test")]
 mod effect;
 
 #[cfg(feature = "system-query-test")]
 mod probe {
-    use super::{exchange, report, Channel};
+    use super::operations::{Session, NULL, READ, SUBMIT};
+    use super::{report, Body, Channel, QUERY, STATUS};
 
-    const SUBMIT: u8 = 1;
-    const STATUS: u8 = 2;
-    const ACK: u8 = 7;
-
-    // boot_query.idl の count に対する SELF 要求。スコープ21、主体1、照会権限19。
-    fn count(serial: u8, enabled: bool) -> [u8; 42] {
-        let mut request = [0; 42];
-        request[..7].copy_from_slice(&[0x8a, 0x82, 21, 1, serial, 0, 0x75]);
-        request[7..28].copy_from_slice(b"::ipm::Queries::count");
-        request[28..].copy_from_slice(&[
-            1, 0x82, 1, 1, 0x82, 19, 1, 0xf6, 0x82, 1, 1, 0x82, 2, 0xf4 | enabled as u8,
-        ]);
-        request
-    }
+    const COUNT: &[u8] = b"::ipm::Queries::count";
 
     pub(super) fn check_count(channel: Channel) -> bool {
-        const FIRST: &[u8] = &[0x83, 0, 1, 0x86, 0x82, 21, 1, 1, 2, 1, 0, 2];
-        const SPENT: &[u8] = &[0x83, 0, 1, 0x86, 0x82, 21, 1, 1, 2, 1, 0, 0xf6];
-        const RETIRED: &[u8] = &[0x83, 0, 3, 0];
-        const DENIED: &[u8] = &[0x83, 0, 1, 0x86, 0x82, 21, 1, 2, 0, 2, 1, 0xf6];
+        let mut session = Session::new(channel);
+        let request = session.request(QUERY, 1, READ, COUNT, [2, 0xf5]);
+        let first = session.reply(QUERY, 1, &[2, 1, 0, 2]);
+        let spent = session.reply(QUERY, 1, &[2, 1, 0, NULL]);
+        let status = Body::new(&[0x83]).reference(QUERY, session.epoch).append(&[1, 0xf5]);
 
         // 同じ要求の再送と本文付きの状態照会で、二度目の開示がないことを確認する。
-        let request = count(1, true);
         if !channel.rejects_other_boot(SUBMIT, &request)
-            || !exchange(channel, SUBMIT, 2, &request, FIRST)
-            || !exchange(channel, SUBMIT, 3, &request, SPENT)
-            || !exchange(channel, STATUS, 4, &[0x83, 0x82, 21, 1, 1, 0xf5], SPENT)
-            || !exchange(channel, ACK, 5, &[0x82, 0x82, 21, 1, 1], RETIRED)
+            || !session.reject_stale(QUERY, READ, COUNT, [2, 0xf5])
+            || !session.send(SUBMIT, &request, &first)
+            || !session.send(SUBMIT, &request, &spent)
+            || !session.send(STATUS, &status, &spent)
+            || !session.retire(QUERY, 1)
         {
             return false;
         }
 
         // 次の要求は署名済みの認可関数が拒否する。記録を解放してから起動を続ける。
-        exchange(channel, SUBMIT, 6, &count(2, false), DENIED)
-            && exchange(channel, ACK, 7, &[0x82, 0x82, 21, 1, 2], RETIRED)
+        let disabled = session.request(QUERY, 2, READ, COUNT, [2, 0xf4]);
+        let denied = session.reply(QUERY, 2, &[0, 2, 1, NULL]);
+        session.send(SUBMIT, &disabled, &denied)
+            && session.retire(QUERY, 2)
             && report(b"IPM signed query verified\n")
     }
 }
