@@ -28,6 +28,7 @@ impl Session {
     fn verify_update(&mut self) -> bool {
         // 返却枠は2回分あるが、更新前の値は再送で開示できない。
         self.change(1, READ, ADD, 7, false)
+            && self.check_previous(EFFECT, 2, WRITE, ADD, [0, 7])
             && self.change(2, WRITE, ADD, 7, true)
             && self.read(1, 7)
             && self.change(3, WRITE, SET, 8, true)

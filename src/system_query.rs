@@ -198,6 +198,25 @@ mod operations {
             submit((scope, self.epoch), serial, (authority, self.epoch), name, args)
         }
 
+        // 同じ署名済み操作を、初回と同じ通番・起動番号で組み立て直す。
+        // 初回に送ったバイト列との一致は mBoot 側で採ったハッシュで検査する。
+        pub fn check_previous(&self, scope: u8, serial: u8, authority: u8, name: &[u8], args: [u8; 2]) -> bool {
+            let Some(value) = option_env!("MBOOT_TEST_SYSTEM_PRIOR_EPOCH") else { return true };
+            let Ok(epoch) = value.parse::<u64>() else { return false };
+            if epoch == 0 || epoch == self.epoch {
+                return false;
+            }
+
+            let mut previous = self.channel;
+            previous.session[8..].copy_from_slice(&epoch.to_le_bytes());
+            let request = submit((scope, epoch), serial, (authority, epoch), name, args);
+            let sequence = self.sequence + 1;
+            let rejected = mnu_abi::hypervisor::HYPERCALL_INVALID_ARGUMENT;
+            previous.send(SUBMIT, sequence, &request) == Some(rejected)
+                && exchange(self.channel, SUBMIT, sequence, &request, EMPTY)
+                && report(b"IPM prior System request rejected\n")
+        }
+
         pub fn reject_stale(&mut self, scope: u8, authority: u8, name: &[u8], args: [u8; 2]) -> bool {
             // 外側の起動番号を保ったまま、本文中の参照だけを一つずつ旧世代にする。
             let old = (self.epoch ^ (1 << 32)).max(1);
@@ -252,6 +271,7 @@ mod probe {
         // 同じ要求の再送と本文付きの状態照会で、二度目の開示がないことを確認する。
         if !channel.rejects_other_boot(SUBMIT, &request)
             || !session.reject_stale(QUERY, READ, COUNT, [2, 0xf5])
+            || !session.check_previous(QUERY, 1, READ, COUNT, [2, 0xf5])
             || !session.send(SUBMIT, &request, &first)
             || !session.send(SUBMIT, &request, &spent)
             || !session.send(STATUS, &status, &spent)
