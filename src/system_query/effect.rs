@@ -1,6 +1,6 @@
 //! boot_effect.idl を使い、System から変更・照会・停止を順に検査する。
 use super::operations::{Session, CONTROL_STATUS, NULL, READ, STOP, SUBMIT};
-use super::{report, Body, Channel, EMPTY, QUERY};
+use super::{report, Body, EMPTY, QUERY};
 
 const EFFECT: u8 = 22;
 const WRITE: u8 = 23;
@@ -28,7 +28,6 @@ impl Session {
     fn verify_update(&mut self) -> bool {
         // 返却枠は2回分あるが、更新前の値は再送で開示できない。
         self.change(1, READ, ADD, 7, false)
-            && self.check_previous(EFFECT, 2, WRITE, ADD, [0, 7])
             && self.change(2, WRITE, ADD, 7, true)
             && self.read(1, 7)
             && self.change(3, WRITE, SET, 8, true)
@@ -101,12 +100,11 @@ impl Session {
     }
 }
 
-pub(super) fn verify(channel: Channel) -> bool {
-    let mut session = Session::new(channel);
+pub(super) fn verify(session: &mut Session) -> bool {
     let previous = session.request(EFFECT, 1, WRITE, ADD, [0, 7]);
     let stop = Body::new(&[0x81]).reference(WRITE, session.epoch);
-    channel.rejects_other_boot(SUBMIT, &previous)
-        && channel.rejects_other_boot(STOP, &stop)
+    session.rejects_other_boot(SUBMIT, &previous)
+        && session.rejects_other_boot(STOP, &stop)
         && session.reject_stale(EFFECT, WRITE, ADD, [0, 7])
         && session.verify_update()
         && session.verify_denials()
@@ -114,5 +112,5 @@ pub(super) fn verify(channel: Channel) -> bool {
         && session.verify_position_fault()
         && session.verify_stop()
         && session.verify_both_closed()
-        && report(b"IPM signed effect verified\n")
+        && (session.replaying() || report(b"IPM signed effect verified\n"))
 }

@@ -139,12 +139,12 @@ pub fn check(backend: u32) -> bool {
     }
 
     #[cfg(feature = "system-query-test")]
-    if !probe::check_count(channel) {
+    if !operations::verify(channel, probe::check_count) {
         return false;
     }
 
     #[cfg(feature = "system-effect-test")]
-    if !effect::verify(channel) {
+    if !operations::verify(channel, effect::verify) {
         return false;
     }
 
@@ -159,7 +159,7 @@ fn report(message: &[u8]) -> bool {
 
 #[cfg(any(feature = "system-query-test", feature = "system-effect-test"))]
 mod operations {
-    use super::{exchange, report, Body, Channel, EMPTY};
+    use super::{exchange, report, Body, Channel, EMPTY, QUERY, STATUS};
 
     pub(super) const SUBMIT: u8 = 1;
     pub(super) const STOP: u8 = 3;
@@ -174,15 +174,48 @@ mod operations {
         sequence: u8,
     }
 
+    // 前回の全要求を同じ順に構成し、拒否された後で今回の操作を検査する。
+    pub(super) fn verify(channel: Channel, run: fn(&mut Session) -> bool) -> bool {
+        if let Some(value) = option_env!("MBOOT_TEST_SYSTEM_PRIOR_EPOCH") {
+            let Ok(epoch) = value.parse::<u64>() else { return false };
+            if epoch == 0 || epoch == channel.epoch() {
+                return false;
+            }
+
+            let mut prior = Session { channel, epoch, sequence: 0 };
+            let status = Body::new(&[0x83]).reference(QUERY, epoch).append(&[1, 0xf4]);
+            if !prior.send(STATUS, &status, EMPTY) || !run(&mut prior)
+                || !report(b"IPM prior System requests rejected\n")
+            {
+                return false;
+            }
+        }
+
+        // 通番 1 は起動時の STATUS で使用済み。
+        run(&mut Session { channel, epoch: channel.epoch(), sequence: 1 })
+    }
+
     impl Session {
-        pub fn new(channel: Channel) -> Self {
-            // 通番 1 は起動時の STATUS で使用済み。
-            Self { channel, epoch: channel.epoch(), sequence: 1 }
+        pub fn replaying(&self) -> bool {
+            self.epoch != self.channel.epoch()
+        }
+
+        pub fn rejects_other_boot(&self, kind: u8, payload: &[u8]) -> bool {
+            self.replaying() || self.channel.rejects_other_boot(kind, payload)
         }
 
         pub fn send(&mut self, kind: u8, payload: &[u8], expected: &[u8]) -> bool {
             self.sequence += 1;
-            exchange(self.channel, kind, self.sequence, payload, expected)
+            if !self.replaying() {
+                return exchange(self.channel, kind, self.sequence, payload, expected);
+            }
+
+            // 前回の通信全体は mBoot が拒否し、外側だけ更新した旧本文は IPM が拒否する。
+            let mut previous = self.channel;
+            previous.session[8..].copy_from_slice(&self.epoch.to_le_bytes());
+            let rejected = mnu_abi::hypervisor::HYPERCALL_INVALID_ARGUMENT;
+            previous.send(kind, self.sequence, payload) == Some(rejected)
+                && exchange(self.channel, kind, self.sequence, payload, EMPTY)
         }
 
         pub fn retire(&mut self, scope: u8, serial: u8) -> bool {
@@ -198,25 +231,6 @@ mod operations {
             submit((scope, self.epoch), serial, (authority, self.epoch), name, args)
         }
 
-        // 同じ署名済み操作を、初回と同じ通番・起動番号で組み立て直す。
-        // 初回に送ったバイト列との一致は mBoot 側で採ったハッシュで検査する。
-        pub fn check_previous(&self, scope: u8, serial: u8, authority: u8, name: &[u8], args: [u8; 2]) -> bool {
-            let Some(value) = option_env!("MBOOT_TEST_SYSTEM_PRIOR_EPOCH") else { return true };
-            let Ok(epoch) = value.parse::<u64>() else { return false };
-            if epoch == 0 || epoch == self.epoch {
-                return false;
-            }
-
-            let mut previous = self.channel;
-            previous.session[8..].copy_from_slice(&epoch.to_le_bytes());
-            let request = submit((scope, epoch), serial, (authority, epoch), name, args);
-            let sequence = self.sequence + 1;
-            let rejected = mnu_abi::hypervisor::HYPERCALL_INVALID_ARGUMENT;
-            previous.send(SUBMIT, sequence, &request) == Some(rejected)
-                && exchange(self.channel, SUBMIT, sequence, &request, EMPTY)
-                && report(b"IPM prior System request rejected\n")
-        }
-
         pub fn reject_stale(&mut self, scope: u8, authority: u8, name: &[u8], args: [u8; 2]) -> bool {
             // 外側の起動番号を保ったまま、本文中の参照だけを一つずつ旧世代にする。
             let old = (self.epoch ^ (1 << 32)).max(1);
@@ -230,7 +244,7 @@ mod operations {
                 && self.send(SUBMIT, &stale_auth, EMPTY)
                 && self.send(STOP, &stale_stop, EMPTY)
                 && self.send(CONTROL_STATUS, &stale_status, EMPTY)
-                && report(b"IPM stale references rejected\n")
+                && (self.replaying() || report(b"IPM stale references rejected\n"))
         }
     }
 
@@ -257,21 +271,19 @@ mod effect;
 #[cfg(feature = "system-query-test")]
 mod probe {
     use super::operations::{Session, NULL, READ, SUBMIT};
-    use super::{report, Body, Channel, QUERY, STATUS};
+    use super::{report, Body, QUERY, STATUS};
 
     const COUNT: &[u8] = b"::ipm::Queries::count";
 
-    pub(super) fn check_count(channel: Channel) -> bool {
-        let mut session = Session::new(channel);
+    pub(super) fn check_count(session: &mut Session) -> bool {
         let request = session.request(QUERY, 1, READ, COUNT, [2, 0xf5]);
         let first = session.reply(QUERY, 1, &[2, 1, 0, 2]);
         let spent = session.reply(QUERY, 1, &[2, 1, 0, NULL]);
         let status = Body::new(&[0x83]).reference(QUERY, session.epoch).append(&[1, 0xf5]);
 
         // 同じ要求の再送と本文付きの状態照会で、二度目の開示がないことを確認する。
-        if !channel.rejects_other_boot(SUBMIT, &request)
+        if !session.rejects_other_boot(SUBMIT, &request)
             || !session.reject_stale(QUERY, READ, COUNT, [2, 0xf5])
-            || !session.check_previous(QUERY, 1, READ, COUNT, [2, 0xf5])
             || !session.send(SUBMIT, &request, &first)
             || !session.send(SUBMIT, &request, &spent)
             || !session.send(STATUS, &status, &spent)
@@ -285,6 +297,6 @@ mod probe {
         let denied = session.reply(QUERY, 2, &[0, 2, 1, NULL]);
         session.send(SUBMIT, &disabled, &denied)
             && session.retire(QUERY, 2)
-            && report(b"IPM signed query verified\n")
+            && (session.replaying() || report(b"IPM signed query verified\n"))
     }
 }
