@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod acpi_power;
 mod anti_rollback;
 mod boot_state;
 mod boot_ui;
@@ -1224,10 +1225,38 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     drop(loading_animation);
     boot_ui::finish_loading();
+    let rsdp = system_table
+        .config_table()
+        .iter()
+        .find(|table| table.guid == uefi::table::cfg::ACPI2_GUID)
+        .map(|table| table.address as u64);
     let (_system_table, memory_map_iter) =
         unsafe { system_table.exit_boot_services(UefiMemType::LOADER_DATA) };
 
     println!("boot service exit");
+
+    let power = rsdp.and_then(|root| {
+        acpi_power::discover(root, |address, length| {
+            let end = address.checked_add(length as u64)?;
+            if address == 0 || end > (1u64 << 47) || !memory_map_iter.entries().any(|entry| {
+                matches!(entry.ty, UefiMemType::ACPI_RECLAIM | UefiMemType::ACPI_NON_VOLATILE)
+                    && address >= entry.phys_start
+                    && entry.page_count.checked_mul(4096)
+                        .and_then(|size| entry.phys_start.checked_add(size))
+                        .is_some_and(|limit| end <= limit)
+            }) {
+                return None;
+            }
+            // SAFETY: before entering mnu, firmware still maps physical RAM
+            // identically. Every bounded read, including the complete table,
+            // fits one ACPI memory region; no pages have been reclaimed.
+            Some(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
+        })
+    });
+    println!("ACPI power: reset={} sleep={}",
+        power.as_ref().is_some_and(|p| p.reset.is_some()),
+        power.as_ref().is_some_and(|p| p.sleep.is_some()));
+
 
     let map_count;
     unsafe {
@@ -1283,6 +1312,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         BOOT_INFO.smp_handoff_addr = addr_of_mut!(SMP_HANDOFF) as u64;
         BOOT_INFO.smp_handoff_size = core::mem::size_of::<SmpHandoff>() as u32;
         BOOT_INFO.feature_flags = BOOT_FEATURE_SMP;
+        if let Some(registers) = power {
+            let (reset_port, reset_value) = registers.reset.unwrap_or_default();
+            let (sleep_port, sleep_type) = registers.sleep.unwrap_or_default();
+            BOOT_INFO.power = mnu_abi::boot::PlatformPower {
+                reset_port, reset_value, sleep_port, sleep_type,
+            };
+            BOOT_INFO.feature_flags |= mnu_abi::boot::BOOT_FEATURE_PLATFORM_POWER;
+        }
         if ab_layout {
             BOOT_INFO.feature_flags |= BOOT_FEATURE_SYSTEM_SLOT;
         }
