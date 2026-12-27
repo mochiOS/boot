@@ -4,7 +4,7 @@ use super::*;
 use crate::domain_hypercall::invoke_raw;
 
 const DATA: *mut u8 = 0x30000 as *mut u8;
-const CONTROL: *const [u64; 3] = 0x31000 as *const [u64; 3];
+const CONTROL: *const [u64; 4] = 0x31000 as *const [u64; 4];
 const SECTORS: u64 = 262144;
 const REPORT: u64 = 0x4541_0123;
 
@@ -33,7 +33,12 @@ pub fn serve(
     set_status_bits(transport.common, DEVICE_STATUS_DRIVER_OK)?;
     let mut index = 0u16;
     loop {
-        let [serial, lba, command] = unsafe { read_volatile(CONTROL) };
+        // 発行時の起動番号を保持し、完了時に制御ページを読み直さない。
+        let [serial, lba, command, epoch] = unsafe { read_volatile(CONTROL) };
+        if epoch == 0 {
+            return Err(Error::InvalidConfiguration);
+        }
+
         let size = prepare(lba, command)?;
         let slot = u64::from(index % QUEUE_SIZE);
         index = index.wrapping_add(1);
@@ -51,7 +56,7 @@ pub fn serve(
         }
         // 次の許可まで専用 VM を休止する。
         let result =
-            unsafe { invoke_raw(info.hypervisor_backend, REPORT, serial, success as u64, 0) };
+            unsafe { invoke_raw(info.hypervisor_backend, REPORT, serial, success as u64, epoch) };
         if !success || result != HYPERCALL_SUCCESS {
             return Err(Error::IoFailed);
         }
