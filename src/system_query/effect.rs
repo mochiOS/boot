@@ -1,5 +1,5 @@
 //! boot_effect.idl を使い、System から変更・照会・停止を順に検査する。
-use super::{exchange, report};
+use super::{exchange, report, Channel};
 
 const SUBMIT: u8 = 1;
 const STOP: u8 = 3;
@@ -24,14 +24,14 @@ fn request(scope: u8, serial: u8, authority: u8, name: &[u8; 3], value: u8) -> [
 }
 
 struct Session {
-    backend: u32,
+    channel: Channel,
     sequence: u8,
 }
 
 impl Session {
     fn send(&mut self, kind: u8, payload: &[u8], expected: &[u8]) -> bool {
         self.sequence += 1;
-        exchange(self.backend, kind, self.sequence, payload, expected)
+        exchange(self.channel, kind, self.sequence, payload, expected)
     }
 
     fn retire(&mut self, scope: u8, serial: u8) -> bool {
@@ -127,9 +127,15 @@ impl Session {
     }
 }
 
-pub(super) fn verify(backend: u32) -> bool {
+pub(super) fn verify(channel: Channel) -> bool {
     // 通番1は起動時の STATUS で使用済み。
-    let mut session = Session { backend, sequence: 1 };
+    let mut session = Session { channel, sequence: 1 };
+    let previous = request(EFFECT, 1, WRITE, b"add", 7);
+    if !channel.rejects_other_boot(SUBMIT, &previous)
+        || !channel.rejects_other_boot(STOP, &[0x81, 0x82, WRITE, 1])
+    {
+        return false;
+    }
     session.verify_update()
         && session.verify_denials()
         && session.verify_private_version()
