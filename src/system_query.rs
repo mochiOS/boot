@@ -4,6 +4,8 @@ use mnu_abi::hypervisor::{HypercallNumber, HYPERCALL_SUCCESS};
 const MAILBOX: *mut u8 = 0x30000 as *mut u8;
 #[cfg(all(feature = "system-window", feature = "system-query"))]
 compile_error!("System の照会と固定領域の操作は別々の起動構成が必要です");
+#[cfg(feature = "system-process")]
+const PORT: u64 = 20;
 #[cfg(feature = "system-window")]
 const PORT: u64 = 11;
 #[cfg(feature = "system-query")]
@@ -143,6 +145,9 @@ pub fn check(backend: u32) -> bool {
     let channel = Channel { backend, session };
     #[cfg(feature = "system-window")]
     return window::run(channel);
+
+    #[cfg(feature = "system-process")]
+    return process::run(channel);
 
     #[cfg(feature = "system-query")]
     query(channel)
@@ -320,3 +325,31 @@ mod probe {
 
 #[cfg(feature = "system-window")]
 mod window;
+#[cfg(feature = "system-process")]
+mod process;
+
+#[cfg(any(feature = "system-window", feature = "system-process"))]
+fn submit(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body) -> bool {
+    expect(channel, serial, authority, operation, args, [2, 1, 0])
+}
+
+#[cfg(any(feature = "system-window", feature = "system-process"))]
+fn expect(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body, result: [u8; 3]) -> bool {
+    let epoch = channel.epoch();
+    let request = Body::new(&[0x8a]).reference(PORT as u8, epoch)
+        .append(&[serial, 0]);
+    let request = if operation.len() < 24 {
+        request.append(&[0x60 + operation.len() as u8])
+    } else {
+        request.append(&[0x78, operation.len() as u8])
+    };
+    let request = request.append(operation).append(&[1]).reference(1, 1)
+        .reference(authority, epoch).append(&[0xf6]).reference(1, 1).append(args);
+    let expected = Body::new(&[0x83, 0, 1, 0x86]).reference(PORT as u8, epoch)
+        .append(&[serial]).append(&result).append(&[0xf6]);
+    let ack = Body::new(&[0x82]).reference(PORT as u8, epoch).append(&[serial]);
+
+    let sequence = serial * 2 - 1;
+    exchange(channel, 1, sequence, &request, &expected)
+        && exchange(channel, 7, sequence + 1, &ack, &[0x83, 0, 3, 0])
+}

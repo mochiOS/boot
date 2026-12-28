@@ -1,4 +1,6 @@
-use super::{exchange, report, Body, Channel};
+use super::{report, submit, Body, Channel};
+#[cfg(feature = "system-allocate-test")]
+use super::expect;
 
 #[cfg(any(
     all(feature = "system-transfer", feature = "system-allocate"),
@@ -6,34 +8,9 @@ use super::{exchange, report, Body, Channel};
 ))]
 compile_error!("固定領域の操作は確保または移転のどちらか一つを指定してください");
 
-const SCOPE: u8 = 11;
 const AUTHORITY: u8 = 8;
 #[cfg(not(feature = "system-allocate"))]
 const STOP: u8 = 10;
-
-fn submit(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body) -> bool {
-    expect(channel, serial, authority, operation, args, [2, 1, 0])
-}
-
-fn expect(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body, result: [u8; 3]) -> bool {
-    let epoch = channel.epoch();
-    let request = Body::new(&[0x8a]).reference(SCOPE, epoch)
-        .append(&[serial, 0]);
-    let request = if operation.len() < 24 {
-        request.append(&[0x60 + operation.len() as u8])
-    } else {
-        request.append(&[0x78, operation.len() as u8])
-    };
-    let request = request.append(operation).append(&[1]).reference(1, 1)
-        .reference(authority, epoch).append(&[0xf6]).reference(1, 1).append(args);
-    let expected = Body::new(&[0x83, 0, 1, 0x86]).reference(SCOPE, epoch)
-        .append(&[serial]).append(&result).append(&[0xf6]);
-    let ack = Body::new(&[0x82]).reference(SCOPE, epoch).append(&[serial]);
-
-    let sequence = serial * 2 - 1;
-    exchange(channel, 1, sequence, &request, &expected)
-        && exchange(channel, 7, sequence + 1, &ack, &[0x83, 0, 3, 0])
-}
 
 #[cfg(feature = "system-allocate")]
 pub(super) fn run(channel: Channel) -> bool {
