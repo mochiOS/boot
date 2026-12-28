@@ -93,8 +93,11 @@ fn terminate_unread(channel: Channel) -> bool {
         unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
     }
     let child = Body::new(&[0x81]).reference(13, 1);
-    submit(channel, 3, CONTROL, TERMINATE, &child)
-        && super::domain_ipc::closed(channel.backend, channel.session)
+    #[cfg(feature = "system-process-ipc-exit")]
+    let ended = super::expect(channel, 3, CONTROL, TERMINATE, &child, [0, 2, 1]);
+    #[cfg(not(feature = "system-process-ipc-exit"))]
+    let ended = submit(channel, 3, CONTROL, TERMINATE, &child);
+    ended && super::domain_ipc::closed(channel.backend, channel.session)
         && report(b"IPM process control committed\n")
 }
 
