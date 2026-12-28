@@ -43,7 +43,6 @@ use mochios_mdriver_protocol::{
     INSTALL_METADATA_PAGE as MDRIVER_INSTALL_METADATA_PAGE,
 };
 
-use mnu::cext::disk::McxDiskOps;
 use mnu::hypervisor_guest;
 use spin::mutex::Mutex;
 
@@ -410,10 +409,6 @@ fn initialize_storage() -> Result<(), Error> {
             candidate.features,
             Some(unique_guid),
         )?);
-        drop(guard);
-        if !mnu::cext::disk::activate_bundle(1, &MDRIVER_DISK_OPS) {
-            return Err(Error::Device);
-        }
         Ok(())
     })
 }
@@ -505,7 +500,8 @@ pub fn storage_control(
     let mut guard = CLIENT.lock();
     let client = guard.as_mut().ok_or(Error::Device)?;
     if client.scoped.is_some()
-        || (client.block.is_some() && operation != STORAGE_CONTROL_INSPECT)
+        || (operation != STORAGE_CONTROL_INSPECT
+            && client.block.is_some_and(|boot| boot.device_id == device_id))
         || !client
             .block_candidates
             .iter()
@@ -719,51 +715,11 @@ fn open_block_device(
     })
 }
 
-extern "C" fn disk_probe() -> i32 {
-    if CLIENT
-        .lock()
-        .as_ref()
-        .and_then(|client| client.block)
-        .is_some()
-    {
-        1
-    } else {
-        ENXIO
-    }
-}
+#[path = "media_channel.rs"]
+mod media_channel;
+pub use media_channel::exchange;
 
-extern "C" fn disk_read(disk_id: u32, lba: u64, buffer: *mut u8, length: usize) -> i32 {
-    if buffer.is_null() || length == 0 || length % 512 != 0 {
-        return EINVAL;
-    }
-    let mut guard = CLIENT.lock();
-    let Some(client) = guard.as_mut() else {
-        return ENXIO;
-    };
-    let Some(block) = scoped_storage::block(client, disk_id) else {
-        return ENXIO;
-    };
-    unsafe { transfer(client, block, lba, buffer, length, false) }
-}
-
-extern "C" fn disk_write(disk_id: u32, lba: u64, buffer: *const u8, length: usize) -> i32 {
-    if buffer.is_null() || length == 0 || length % 512 != 0 {
-        return EINVAL;
-    }
-    let mut guard = CLIENT.lock();
-    let Some(client) = guard.as_mut() else {
-        return ENXIO;
-    };
-    let Some(block) = scoped_storage::block(client, disk_id) else {
-        return ENXIO;
-    };
-    if block.features & MDRIVER_DEVICE_FEATURE_BLOCK_WRITE == 0 {
-        return EROFS;
-    }
-    unsafe { transfer(client, block, lba, buffer.cast_mut(), length, true) }
-}
-
-extern "C" fn disk_flush(disk_id: u32) -> i32 {
+fn flush(disk_id: u32) -> i32 {
     let mut guard = CLIENT.lock();
     let Some(client) = guard.as_mut() else {
         return ENXIO;
@@ -1352,7 +1308,6 @@ fn platform_device_control(
     }
 
     (match authority {
-        "device.storage" => storage_control(operation, device_id, arguments),
         "device.input"
             if operation == mochios_mdriver_protocol::control::MDRIVER_CONTROL_READ_POINTER
                 && device_id == 0
@@ -1383,11 +1338,4 @@ pub static PLATFORM_OPS: mnu::platform::PlatformOps = mnu::platform::PlatformOps
     present_display: platform_present_display,
     commit_display: platform_commit_display,
     device_control: platform_device_control,
-};
-
-static MDRIVER_DISK_OPS: McxDiskOps = McxDiskOps {
-    probe: disk_probe,
-    read_sector: disk_read,
-    write_sector: disk_write,
-    flush: disk_flush,
 };

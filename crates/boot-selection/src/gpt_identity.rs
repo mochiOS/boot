@@ -48,6 +48,66 @@ pub struct UpdateLayout {
     pub state: PartitionRange,
 }
 
+impl UpdateLayout {
+    /// Trusted boot selection is the sole producer. Each range carries its
+    /// partition index, inclusive start and inclusive end in little-endian order.
+    pub const DESCRIPTION_BYTES: usize = 16 + 8 + 7 * 20;
+
+    pub fn describe(&self, guid: [u8;16], capacity: u64) -> [u8; Self::DESCRIPTION_BYTES] {
+        let mut bytes = [0; Self::DESCRIPTION_BYTES];
+        bytes[..16].copy_from_slice(&guid);
+        bytes[16..24].copy_from_slice(&capacity.to_le_bytes());
+        let parts = [self.esp, self.boot[0], self.system[0], self.boot[1], self.system[1], self.data, self.state];
+        for (part, field) in parts.into_iter().zip(bytes[24..].chunks_exact_mut(20)) {
+            field[..4].copy_from_slice(&part.partition_index.to_le_bytes());
+            field[4..12].copy_from_slice(&part.first_lba.to_le_bytes());
+            field[12..].copy_from_slice(&part.last_lba.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_description(bytes: &[u8], guid: [u8;16]) -> Option<Self> {
+        if bytes.len() != Self::DESCRIPTION_BYTES || guid == [0;16] || bytes[..16] != guid {
+            return None;
+        }
+        let capacity = le64(&bytes[16..24]);
+        let mut parts = [PartitionRange { partition_index: 0, first_lba: 0, last_lba: 0 }; 7];
+        for (i, field) in bytes[24..].chunks_exact(20).enumerate() {
+            let part = PartitionRange {
+                partition_index: le32(&field[..4]),
+                first_lba: le64(&field[4..12]),
+                last_lba: le64(&field[12..]),
+            };
+            if part.first_lba == 0 || part.first_lba > part.last_lba || part.last_lba >= capacity
+                || parts[..i].iter().any(|other| other.partition_index == part.partition_index
+                    || (part.first_lba <= other.last_lba && other.first_lba <= part.last_lba))
+            {
+                return None;
+            }
+            parts[i] = part;
+        }
+        if parts[6].sectors() <= 8 { return None; }
+        Some(Self { esp: parts[0], boot: [parts[1],parts[3]], system: [parts[2],parts[4]], data: parts[5], state: parts[6] })
+    }
+
+    /// Authorize a single operation on an already identified boot disk.
+    /// Neither ESP contents nor the selected images or Data are exposed.
+    pub fn allows_update(&self, running: crate::Slot, lba: u64, sectors: u64, _write: bool) -> bool {
+        let Some(last) = sectors.checked_sub(1).and_then(|n| lba.checked_add(n)) else {
+            return false;
+        };
+        let inactive = match running {
+            crate::Slot::A => 1,
+            crate::Slot::B => 0,
+        };
+        let within = |range: PartitionRange| lba >= range.first_lba && last <= range.last_lba;
+        if within(self.state) {
+            return sectors == 1 && matches!(lba - self.state.first_lba, 0 | 8);
+        }
+        within(self.boot[inactive]) || within(self.system[inactive])
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MatchError<E> {
     Read(E),
@@ -228,10 +288,20 @@ pub fn legacy_data_partition<R: SectorReader>(
     reader: &mut R,
     disk_sectors: u64,
 ) -> Result<PartitionRange, MatchError<R::Error>> {
+    boot_partitions(reader, disk_sectors).map(|(_, data)| data)
+}
+
+/// Only publish the two extents after validating the complete partition table.
+pub fn boot_partitions<R: SectorReader>(
+    reader: &mut R,
+    disk_sectors: u64,
+) -> Result<(PartitionRange, PartitionRange), MatchError<R::Error>> {
+    let mut esp = None;
     let mut system = None;
     let mut data = None;
     let header = scan_gpt(reader, disk_sectors, |index, entry| {
         let target = match canonical_guid(&entry[..16]) {
+            ESP_TYPE_GUID => &mut esp,
             SYSTEM_TYPE_GUID => &mut system,
             DATA_TYPE_GUID if le64(&entry[48..56]) & (1 << 60) == 0 => &mut data,
             _ => return Err(MatchError::InvalidGpt),
@@ -249,6 +319,11 @@ pub fn legacy_data_partition<R: SectorReader>(
     let (Some(system), Some(data)) = (system, data) else {
         return Err(MatchError::InvalidGpt);
     };
+    if let Some(esp) = esp {
+        if [system, data].iter().any(|part| part.first_lba <= esp.last_lba && esp.first_lba <= part.last_lba) {
+            return Err(MatchError::InvalidGpt);
+        }
+    }
     if system.first_lba <= data.last_lba && data.first_lba <= system.last_lba {
         return Err(MatchError::InvalidGpt);
     }
@@ -258,7 +333,55 @@ pub fn legacy_data_partition<R: SectorReader>(
     {
         return Err(MatchError::InvalidGpt);
     }
-    Ok(data)
+    Ok((system, data))
+}
+
+/// RAM media can select a stable slot, but cannot persist a trial attempt.
+pub fn ram_boot_partitions<R: SectorReader>(
+    reader: &mut R,
+    disk_sectors: u64,
+) -> Result<(PartitionRange, PartitionRange, Option<crate::Slot>), MatchError<R::Error>> {
+    let mut esp = None;
+    let mut count = 0;
+    let header = scan_gpt(reader, disk_sectors, |_, entry| {
+        count += 1;
+        let kind = canonical_guid(&entry[..16]);
+        if kind == ESP_TYPE_GUID && esp.replace(canonical_guid(&entry[16..32])).is_some() {
+            return Err(MatchError::Ambiguous);
+        }
+        if kind == DATA_TYPE_GUID && le64(&entry[48..56]) & (1 << 60) != 0 {
+            return Err(MatchError::InvalidGpt);
+        }
+        Ok(())
+    })?;
+    if count <= 3 {
+        let (system, data) = boot_partitions(reader, disk_sectors)?;
+        return Ok((system, data, None));
+    }
+    if count != 7 || disk_sectors.checked_sub(1 + header.table_sectors)
+        .is_none_or(|backup| header.last_usable >= backup)
+    {
+        return Err(MatchError::InvalidGpt);
+    }
+    let guid = esp.ok_or(MatchError::InvalidGpt)?;
+    let layout = find_update_layout(reader, disk_sectors, guid)?.ok_or(MatchError::InvalidGpt)?;
+    if layout.state.sectors() < 9 {
+        return Err(MatchError::InvalidGpt);
+    }
+    let mut records = [[0; crate::RECORD_LEN]; 2];
+    for (record, offset) in records.iter_mut().zip([0, 8]) {
+        let mut sector = [0; SECTOR_BYTES];
+        reader.read_sector(layout.state.first_lba + offset, &mut sector)
+            .map_err(MatchError::Read)?;
+        record.copy_from_slice(&sector[..crate::RECORD_LEN]);
+    }
+    let state = crate::newest_valid(&records[0], &records[1]).ok_or(MatchError::InvalidGpt)?;
+    if state.pending().is_some() {
+        return Err(MatchError::InvalidGpt);
+    }
+    let slot = state.active();
+    let system = layout.system[usize::from(slot == crate::Slot::B)];
+    Ok((system, layout.data, Some(slot)))
 }
 
 fn partition_name_eq(entry: &[u8], expected: &str) -> bool {
@@ -481,6 +604,30 @@ mod tests {
     }
 
     #[test]
+    fn ram_boot_requires_a_stable_record_and_uses_the_surviving_copy() {
+        use crate::{BootRecord, Slot, RECORD_LEN};
+
+        let mut disk = layout_disk();
+        let initial = BootRecord::initial();
+        disk.0[200][..RECORD_LEN].copy_from_slice(&initial.encode());
+        assert!(ram_boot_partitions(&mut disk, 256).is_err());
+        // Extend the state partition to contain both copies.
+        disk.0[3][2 * 128 + 40..2 * 128 + 48].copy_from_slice(&215u64.to_le_bytes());
+        finish_crcs(&mut disk);
+        let (system, data, slot) = ram_boot_partitions(&mut disk, 256).unwrap();
+        assert_eq!((system.first_lba, data.first_lba, slot), (60, 140, Some(Slot::A)));
+
+        let pending = initial.stage(Slot::B).unwrap();
+        disk.0[208][..RECORD_LEN].copy_from_slice(&pending.encode());
+        assert!(ram_boot_partitions(&mut disk, 256).is_err());
+        disk.0[208][..RECORD_LEN].copy_from_slice(&initial.encode());
+        disk.0[200][0] ^= 1;
+        assert_eq!(ram_boot_partitions(&mut disk, 256).unwrap().2, Some(Slot::A));
+        disk.0[208][0] ^= 1;
+        assert!(ram_boot_partitions(&mut disk, 256).is_err());
+    }
+
+    #[test]
     fn legacy_boot_only_admits_a_distinct_writable_data_partition() {
         let mut disk = fixture_disk();
         disk.0[2].fill(0);
@@ -636,5 +783,36 @@ mod tests {
             find_update_layout(&mut disk, 256, GUID),
             Err(MatchError::InvalidGpt)
         );
+    }
+}
+
+#[cfg(test)]
+mod update_access {
+    use super::*;
+    use crate::Slot;
+
+    #[test]
+    fn update_targets_are_disjoint_and_state_copies_are_single_sectors() {
+        let part = |start| PartitionRange { partition_index: start as u32, first_lba: start, last_lba: start + 15 };
+        let layout = UpdateLayout { esp: part(40), boot: [part(56),part(88)], system: [part(72),part(104)], data: part(120), state: part(136) };
+        let bytes = layout.describe([1;16], 160);
+        assert_eq!(UpdateLayout::from_description(&bytes, [1;16]), Some(layout));
+        assert_eq!(UpdateLayout::from_description(&bytes, [2;16]), None);
+        assert_eq!(UpdateLayout::from_description(&bytes[1..], [1;16]), None);
+        let mut overlap = bytes;
+        overlap[48..56].copy_from_slice(&40u64.to_le_bytes());
+        assert_eq!(UpdateLayout::from_description(&overlap, [1;16]), None);
+        for (slot, old, new) in [(Slot::A,56,88),(Slot::B,88,56)] {
+            for offset in [0,16] {
+                assert!(layout.allows_update(slot,new+offset,16,true));
+                assert!(!layout.allows_update(slot,old+offset,1,true));
+                assert!(!layout.allows_update(slot,new+offset,17,true));
+            }
+            for (start,len) in [(0,1),(1,1),(40,1),(120,1),(136,2),(137,1),(144,2),(u64::MAX,2),(88,0)] {
+                assert!(!layout.allows_update(slot,start,len,true));
+            }
+            assert!(!layout.allows_update(slot,1,1,false));
+            for copy in [136,144] { assert!(layout.allows_update(slot,copy,1,true)); }
+        }
     }
 }

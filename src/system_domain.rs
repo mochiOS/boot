@@ -2,6 +2,10 @@
 #![no_main]
 
 use core::mem::size_of;
+#[cfg(aux_volume)]
+#[path = "../../drivers/virtio-common/auxiliary.rs"]
+mod auxiliary;
+
 use mnu::mem::allocator::HardenedKernelHeap;
 use mnu::{
     BootInfo, MemoryRegion, MemoryType, BOOT_FEATURE_FRAMEBUFFER, BOOT_FEATURE_HYPERVISOR_DOMAIN,
@@ -131,11 +135,17 @@ pub unsafe extern "sysv64" fn domain_entry(domain_info_ptr: *const DomainBootInf
         halt()
     }
 
-    if mnu::platform::install(&mdriver::PLATFORM_OPS).is_err() {
+    if mnu::cext::bind_platform(mdriver::exchange).is_err()
+        || mnu::platform::install(&mdriver::PLATFORM_OPS).is_err()
+    {
         halt()
     }
     let boot_info = unsafe { &*core::ptr::addr_of!(KERNEL_BOOT_INFO) };
     mnu::smp::set_boot_info_addr(boot_info as *const BootInfo as u64);
+    #[cfg(aux_volume)]
+    if mnu::cext::bind_device(auxiliary::exchange).is_err() {
+        mnu::arch::halt()
+    }
     mnu::kernel_entry(boot_info)
 }
 

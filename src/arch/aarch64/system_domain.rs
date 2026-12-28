@@ -81,6 +81,7 @@ unsafe extern "C" fn __mnu_arm64_system_entry(info: *const DomainBootInfo) -> ! 
         }
     }
     if mnu::hypervisor_guest::invoke(HypercallNumber::Ready, 0, 0, 0) != HYPERCALL_SUCCESS
+        || mnu::cext::bind_platform(mdriver::exchange).is_err()
         || mnu::platform::install(&mdriver::PLATFORM_OPS).is_err()
     {
         halt()

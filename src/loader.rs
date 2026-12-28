@@ -1105,11 +1105,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         };
     let ab_layout = boot_slot.is_some();
-    let boot_esp_guid = if ab_layout {
-        boot_state::boot_esp_guid(system_table.boot_services(), image_handle)
-    } else {
-        None
-    };
+    // Legacy layouts also need an unambiguous boot medium when multiple
+    // controllers expose disks containing a valid System and Data pair.
+    let boot_esp_guid = boot_state::boot_esp_guid(system_table.boot_services(), image_handle);
     if ab_layout {
         println!(
             "A/B boot ESP identity: {}",

@@ -2,6 +2,14 @@
 mod boot_logo;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(aux_volume)");
+    println!("cargo:rerun-if-env-changed=MOCHIOS_AUX_VOLUME");
+    if let Some(path) = std::env::var_os("MOCHIOS_AUX_VOLUME") {
+        let path = std::fs::canonicalize(path).expect("missing auxiliary volume");
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env=MOCHIOS_AUX_VOLUME={}", path.display());
+        println!("cargo:rustc-cfg=aux_volume");
+    }
     let manifest_dir = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("missing manifest dir"),
     );

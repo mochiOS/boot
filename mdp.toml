@@ -3,5 +3,5 @@ format = 1
 [build]
 command = ["mdp", "pipeline", "--recipe", "mdp.recipe.json"]
 requires = ["context"]
-sources = ["kernel", "bootui-source"]
+sources = ["kernel", "bootui-source", "drivers"]
 artifact = "out/mdp/boot.tar.mdp"

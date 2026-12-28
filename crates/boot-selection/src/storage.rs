@@ -7,6 +7,7 @@ use crate::{
 
 pub trait RecordIo {
     type Error;
+    fn outcome_unknown(_: &Self::Error) -> bool { false }
 
     fn read_copy(&mut self, index: usize) -> Result<[u8; RECORD_LEN], Self::Error>;
     fn write_copy(&mut self, index: usize, bytes: &[u8; RECORD_LEN]) -> Result<(), Self::Error>;
@@ -48,7 +49,16 @@ fn commit<IO: RecordIo>(
     selected: SelectedRecord,
     next: BootRecord,
 ) -> Result<BootRecord, StoreError<IO::Error>> {
-    write_and_verify(io, selected.write_copy, next)?;
+    match write_and_verify(io, selected.write_copy, next) {
+        Ok(()) => {}
+        Err(StoreError::Io(error)) if IO::outcome_unknown(&error) => {
+            // Never replay a state write. Both copies must select exactly the
+            // intended transition before a fresh durability barrier is allowed.
+            if load(io)?.record != next { return Err(StoreError::Io(error)); }
+            io.sync().map_err(StoreError::Io)?;
+        }
+        Err(error) => return Err(error),
+    }
     // Also catch a backend which accidentally overwrote the other copy.
     if load(io)?.record != next {
         return Err(StoreError::ReadBackMismatch);
@@ -294,5 +304,44 @@ mod tests {
         assert_eq!(initialize_blank(&mut io), Err(StoreError::NotBlank));
         io.copies = [[0xff; RECORD_LEN]; 2];
         assert_eq!(load(&mut io), Err(StoreError::NoValidRecord));
+    }
+}
+
+#[cfg(test)]
+mod reply_loss {
+    use super::*;
+
+    struct Device {
+        copies: [[u8; RECORD_LEN]; 2],
+        writes: usize,
+        syncs: usize,
+        loss: u8,
+    }
+    impl RecordIo for Device {
+        type Error = ();
+        fn outcome_unknown(_: &()) -> bool { true }
+        fn read_copy(&mut self, index: usize) -> Result<[u8; RECORD_LEN], ()> { Ok(self.copies[index]) }
+        fn write_copy(&mut self, index: usize, bytes: &[u8; RECORD_LEN]) -> Result<(),()> {
+            self.writes += 1;
+            if self.loss == 0 { return Err(()); }
+            self.copies[index] = *bytes;
+            if self.loss == 1 { return Err(()); }
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(),()> {
+            self.syncs += 1;
+            if self.loss == 2 && self.syncs == 1 { return Err(()); }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lost_state_reply_is_resolved_without_repeating_the_write() {
+        for loss in 0..=2 {
+            let mut device = Device { copies: [BootRecord::initial().encode();2], writes: 0, syncs: 0, loss };
+            assert_eq!(stage(&mut device, Slot::B).is_ok(), loss != 0);
+            assert_eq!(device.writes, 1);
+            assert_eq!(device.syncs, usize::from(loss));
+        }
     }
 }

@@ -142,6 +142,14 @@ extern "C" fn __mnu_arm64_native_entry(
     // can enter the allocator. The firmware Image protocol owns that span.
     let info = unsafe {
         BOOT_MEMORY = memory;
+        #[cfg(any(arm64_boot_disk, feature = "arm64-external-boot-disk"))]
+        if let Some(slot) = boot_disk::selected_slot() {
+            BOOT_INFO.system_slot = match slot {
+                mochios_boot_selection::Slot::A => mnu::BOOT_SYSTEM_SLOT_A,
+                mochios_boot_selection::Slot::B => mnu::BOOT_SYSTEM_SLOT_B,
+            };
+            BOOT_INFO.feature_flags |= mnu::BOOT_FEATURE_SYSTEM_SLOT;
+        }
         BOOT_INFO.physical_memory_offset = KERNEL_MAP_OFFSET - base;
         BOOT_INFO.memory_map_addr = core::ptr::addr_of!(BOOT_MEMORY) as u64;
         BOOT_INFO.memory_map_len = memory_count as u64;

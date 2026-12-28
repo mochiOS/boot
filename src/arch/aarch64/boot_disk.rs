@@ -2,16 +2,8 @@
 //! last for this boot, so the source image is safe to use in repeated trials.
 
 use core::ops::Range;
-use mnu::cext::disk::McxDiskOps;
-use mnu::platform::{self, DeviceControlResponse, PlatformError};
-use mnu_abi::status::Error;
-use mochios_boot_selection::gpt_identity::{legacy_data_partition, SectorReader};
-use mochios_mdriver_protocol::control::{
-    MDRIVER_DEVICE_FEATURE_BLOCK_FLUSH, MDRIVER_DEVICE_FEATURE_BLOCK_READ,
-    MDRIVER_DEVICE_FEATURE_BLOCK_WRITE, MDRIVER_DEVICE_FEATURE_EPHEMERAL,
-    MDRIVER_DEVICE_FEATURE_PARTITIONED, MDRIVER_DEVICE_FEATURE_SOFTWARE,
-};
-
+use mnu::platform::{self, PlatformError};
+use mochios_boot_selection::gpt_identity::{SectorReader, ram_boot_partitions};
 #[cfg(arm64_boot_disk)]
 core::arch::global_asm!(
     include_str!(concat!(env!("OUT_DIR"), "/arm64-boot-disk.S")),
@@ -25,15 +17,19 @@ unsafe extern "C" {
 }
 
 const SECTOR_BYTES: usize = 512;
-const DEVICE_ID: u32 = 0;
 
 struct Disk {
     base: usize,
-    length: usize,
+    system: Range<usize>,
     data: Range<usize>,
+    slot: Option<mochios_boot_selection::Slot>,
 }
 
 static DISK: spin::Once<Disk> = spin::Once::new();
+
+pub(super) fn selected_slot() -> Option<mochios_boot_selection::Slot> {
+    DISK.get()?.slot
+}
 
 struct ImageReader<'a>(&'a [u8]);
 
@@ -62,24 +58,22 @@ pub(super) unsafe fn install(base: usize, length: usize) -> bool {
     }
     // SAFETY: The caller owns the range and callbacks are still unpublished.
     let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, length) };
-    let Ok(data) = legacy_data_partition(&mut ImageReader(bytes), (length / SECTOR_BYTES) as u64)
+    let Ok((system, data, slot)) =
+        ram_boot_partitions(&mut ImageReader(bytes), (length / SECTOR_BYTES) as u64)
     else {
         return false;
     };
-    let Some(data_bytes) = data
-        .sectors()
-        .checked_mul(SECTOR_BYTES as u64)
-        .and_then(|size| usize::try_from(size).ok())
-        .and_then(|size| checked_range(data.first_lba, size, length))
-    else {
+    let range = |part: mochios_boot_selection::gpt_identity::PartitionRange| {
+        let size = usize::try_from(part.sectors())
+            .ok()?
+            .checked_mul(SECTOR_BYTES)?;
+        checked_range(part.first_lba, size, length)
+    };
+    let (Some(system), Some(data)) = (range(system), range(data)) else {
         return false;
     };
-    DISK.call_once(|| Disk {
-        base,
-        length,
-        data: data_bytes,
-    });
-    platform::install(&PLATFORM).is_ok() && mnu::cext::disk::activate_bundle(1, &OPERATIONS)
+    DISK.call_once(|| Disk { base, system, data, slot });
+    platform::install(&PLATFORM).is_ok() && mnu::cext::bind_platform(exchange).is_ok()
 }
 
 fn checked_range(lba: u64, length: usize, capacity: usize) -> Option<Range<usize>> {
@@ -91,87 +85,43 @@ fn checked_range(lba: u64, length: usize, capacity: usize) -> Option<Range<usize
     (end <= capacity).then_some(start..end)
 }
 
-extern "C" fn probe() -> i32 {
-    i32::from(DISK.get().is_some())
-}
+// The transport owns a single retained image. Never expose a whole-image write.
+static ACCESS: spin::Mutex<()> = spin::Mutex::new(());
 
-extern "C" fn read(id: u32, lba: u64, output: *mut u8, length: usize) -> i32 {
-    transfer(id, lba, output, length, false)
-}
-
-extern "C" fn write(id: u32, lba: u64, input: *const u8, length: usize) -> i32 {
-    transfer(id, lba, input.cast_mut(), length, true)
-}
-
-fn transfer(id: u32, lba: u64, buffer: *mut u8, length: usize, write: bool) -> i32 {
-    let Some(disk) = DISK.get().filter(|_| id == DEVICE_ID) else {
-        return Error::NotFound.into_raw() as i32;
-    };
-    let Some(range) = checked_range(lba, length, disk.length).filter(|_| !buffer.is_null()) else {
-        return Error::InvalidArgument.into_raw() as i32;
-    };
-    let address = (disk.base + range.start) as *mut u8;
-    if write {
-        if range.start < disk.data.start || range.end > disk.data.end {
-            return Error::AccessDenied.into_raw() as i32;
+fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
+    let disk = DISK.get().ok_or(-6)?;
+    let (word, bytes) = frame.split_at_mut_checked(8).ok_or(-22)?;
+    let lba = u64::from_le_bytes(word[..].try_into().map_err(|_| -22)?);
+    let empty = bytes.is_empty() && lba == 0;
+    let result = match op {
+        1 if empty => (disk.system.len() / SECTOR_BYTES) as u64 | (1 << 32),
+        6 if empty => (disk.data.len() / SECTOR_BYTES) as u64,
+        7 if empty => (disk.system.start / SECTOR_BYTES) as u64,
+        8 if empty => (disk.data.start / SECTOR_BYTES) as u64,
+        5 if empty => 0,
+        2..=4 => {
+            let region = if op == 2 { &disk.system } else { &disk.data };
+            let range = checked_range(lba, bytes.len(), region.len()).ok_or(-22)?;
+            let _guard = ACCESS.lock();
+            // SAFETY: install retained this RAM, the range is bounded and ACCESS
+            // excludes simultaneous references to the region.
+            let media = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (disk.base + region.start + range.start) as *mut u8,
+                    bytes.len(),
+                )
+            };
+            if op == 4 {
+                media.copy_from_slice(bytes);
+            } else {
+                bytes.copy_from_slice(media);
+            }
+            0
         }
-        // SAFETY: The kernel serializes disk operations and supplies a
-        // separate kernel buffer. The checked target lies wholly in Data.
-        unsafe { core::ptr::copy_nonoverlapping(buffer, address, length) };
-    } else {
-        // SAFETY: The checked source lies wholly in the retained Image. The
-        // kernel supplies a separate writable buffer under the same lock.
-        unsafe { core::ptr::copy_nonoverlapping(address, buffer, length) };
-    }
-    0
-}
-
-extern "C" fn flush(id: u32) -> i32 {
-    if id == DEVICE_ID && DISK.get().is_some() {
-        // Operations are serialized and complete in RAM before returning.
-        0
-    } else {
-        Error::NotFound.into_raw() as i32
-    }
-}
-
-static OPERATIONS: McxDiskOps = McxDiskOps {
-    probe,
-    read_sector: read,
-    write_sector: write,
-    flush,
-};
-
-fn device_control(
-    authority: &str,
-    operation: u16,
-    id: u32,
-    args: [u64; 4],
-) -> Result<DeviceControlResponse, PlatformError> {
-    if authority != "device.storage" || operation != mnu_abi::STORAGE_CONTROL_LIST_DEVICE {
-        return Err(PlatformError::Unsupported);
-    }
-    if id != 0 || args[1..] != [0; 3] {
-        return Err(PlatformError::InvalidRequest);
-    }
-    let (status, features) = if args[0] == 0 {
-        (
-            mnu_abi::STORAGE_STATUS_OK,
-            MDRIVER_DEVICE_FEATURE_SOFTWARE
-                | MDRIVER_DEVICE_FEATURE_EPHEMERAL
-                | MDRIVER_DEVICE_FEATURE_PARTITIONED
-                | MDRIVER_DEVICE_FEATURE_BLOCK_READ
-                | MDRIVER_DEVICE_FEATURE_BLOCK_WRITE
-                | MDRIVER_DEVICE_FEATURE_BLOCK_FLUSH,
-        )
-    } else {
-        (mnu_abi::STORAGE_STATUS_END, 0)
+        _ => return Err(-38),
     };
-    Ok(DeviceControlResponse {
-        status,
-        device_id: DEVICE_ID,
-        values: [features, 0, 0, 0],
-    })
+    word.copy_from_slice(&result.to_le_bytes());
+    Ok(())
 }
 
 static PLATFORM: platform::PlatformOps = platform::PlatformOps {
@@ -179,5 +129,5 @@ static PLATFORM: platform::PlatformOps = platform::PlatformOps {
     display_transfer_limit: || Err(PlatformError::Unsupported),
     present_display: |_, _, _, _, _| Err(PlatformError::Unsupported),
     commit_display: |_, _, _, _| Err(PlatformError::Unsupported),
-    device_control,
+    device_control: |_, _, _, _| Err(PlatformError::Unsupported),
 };
