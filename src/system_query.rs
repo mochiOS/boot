@@ -2,9 +2,9 @@ use crate::domain_hypercall::invoke_raw;
 use mnu_abi::hypervisor::{HypercallNumber, HYPERCALL_SUCCESS};
 
 const MAILBOX: *mut u8 = 0x30000 as *mut u8;
-#[cfg(all(feature = "system-transfer", feature = "system-query"))]
-compile_error!("System の照会と移転は別々の起動構成が必要です");
-#[cfg(feature = "system-transfer")]
+#[cfg(all(feature = "system-window", feature = "system-query"))]
+compile_error!("System の照会と固定領域の操作は別々の起動構成が必要です");
+#[cfg(feature = "system-window")]
 const PORT: u64 = 11;
 #[cfg(feature = "system-query")]
 const PORT: u64 = 17;
@@ -141,8 +141,8 @@ pub fn check(backend: u32) -> bool {
         return false;
     }
     let channel = Channel { backend, session };
-    #[cfg(feature = "system-transfer")]
-    return transfer::run(channel);
+    #[cfg(feature = "system-window")]
+    return window::run(channel);
 
     #[cfg(feature = "system-query")]
     query(channel)
@@ -318,5 +318,5 @@ mod probe {
     }
 }
 
-#[cfg(feature = "system-transfer")]
-mod transfer;
+#[cfg(feature = "system-window")]
+mod window;

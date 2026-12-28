@@ -2,8 +2,8 @@ ENTRY(domain_entry)
 
 SECTIONS
 {
-    /* 通信ページと移転用の固定領域をカーネルのロード範囲から除外する。 */
-    . = DEFINED(__system_transfer) ? 0x35000 :
+    /* 通信ページと確保・移転用の固定領域をカーネルのロード範囲から除外する。 */
+    . = DEFINED(__system_window) ? 0x35000 :
         DEFINED(__system_query) ? 0x31000 : 0x10000;
     __kernel_start = .;
 
