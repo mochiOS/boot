@@ -1,0 +1,154 @@
+//! 起動時の一方向通信。共有ページを上書きする前に、返信をローカルに固定する。
+
+use super::domain_frame::{Body, HEADER, header};
+use crate::domain_hypercall::invoke_raw;
+
+const PAGE: *mut u8 = 0x30000 as *mut u8;
+const SEND_WAIT: u64 = 0x4541_010a;
+const RECEIVE: u64 = 0x4541_0101;
+const MESSAGE: &[u8; 8] = b"starting";
+
+struct Endpoint {
+    backend: u32,
+    session: [u8; 16],
+    port: u8,
+    principal: u8,
+    authority: u8,
+}
+
+impl Endpoint {
+    fn epoch(&self) -> u64 {
+        u64::from_le_bytes(self.session[8..].try_into().unwrap())
+    }
+
+    fn exchange(&self, data: &[u8], response: &mut [u8; 128]) -> Option<usize> {
+        let port = u64::from(self.port);
+        if data.len() > 128 || self.epoch() == 0 {
+            return None;
+        }
+        // このページはリンカーで予約され、起動直後の単一 vCPU だけが使用する。
+        let ready = unsafe {
+            PAGE.cast::<[u8; 16]>().write(self.session);
+            PAGE.add(16).copy_from_nonoverlapping(data.as_ptr(), data.len());
+            invoke_raw(self.backend, SEND_WAIT, port, 16 + data.len() as u64, 1 << port)
+        };
+        if ready & ((1 << 48) - 1) != 1 << port {
+            return None;
+        }
+        let mut size = ready >> 48;
+        if size == 0 {
+            size = unsafe { invoke_raw(self.backend, RECEIVE, port, 0, 0) };
+        }
+        if size == 0 || size > 128 {
+            return None;
+        }
+        let reply = unsafe { core::slice::from_raw_parts(PAGE, 16 + size as usize) };
+        if reply[..8] != 4u64.to_le_bytes() || reply[8..16] != 1u64.to_le_bytes() {
+            return None;
+        }
+        response[..size as usize].copy_from_slice(&reply[16..]);
+        Some(size as usize)
+    }
+
+    fn request(&self, serial: u8, operation: &[u8], args: Body) -> Body {
+        let epoch = self.epoch();
+        Body::new(&[0x8a]).reference(self.port, epoch)
+            .append(&[serial, 0, 0x60 + operation.len() as u8]).append(operation)
+            .append(&[1]).reference(self.principal, 1).reference(self.authority, epoch)
+            .append(&[0xf6]).reference(self.session[0], 1).append(&args)
+    }
+
+    fn submit(&self, serial: u8, request: &Body, delivery: bool) -> Option<bool> {
+        let seq = serial * 2 - 1;
+        let mut wire = [0; 128];
+        wire[..HEADER].copy_from_slice(&header(1, request.len() as u8, seq));
+        let size = HEADER + request.len();
+        wire[HEADER..size].copy_from_slice(request);
+
+        let mut response = [0; 128];
+        let mut len = self.exchange(&wire[..size], &mut response)?;
+        let received = delivery && &response[..len] == MESSAGE;
+        if received {
+            // 同じ要求番号で受領票を回収する。本文を再送させない。
+            len = self.exchange(&wire[..size], &mut response)?;
+        }
+        let result = Body::new(&[0x83, 0, 1, 0x86]).reference(self.port, self.epoch()).append(&[serial]);
+        if len != HEADER + result.len() + 4 || response[..HEADER] != header(5, (len - HEADER) as u8, seq)
+            || !response[HEADER..len].starts_with(&result)
+        {
+            return None;
+        }
+        let accepted = match &response[len - 4..len] {
+            [2, 1, 0, 0xf6] if received == delivery => true,
+            [0, 2, 1, 0xf6] if !received => false,
+            _ => return None,
+        };
+        let ack = Body::new(&[0x82]).reference(self.port, self.epoch()).append(&[serial]);
+        wire[..HEADER].copy_from_slice(&header(7, ack.len() as u8, seq + 1));
+        wire[HEADER..HEADER + ack.len()].copy_from_slice(&ack);
+        let len = self.exchange(&wire[..HEADER + ack.len()], &mut response)?;
+        (len == HEADER + 4 && response[..HEADER] == header(5, 4, seq + 1)
+            && response[HEADER..len] == [0x83, 0, 3, 0]).then_some(accepted)
+    }
+}
+
+#[cfg(feature = "domain-ipc")]
+pub fn send(backend: u32) -> bool {
+    let session = unsafe { PAGE.cast::<[u8; 16]>().read_volatile() };
+    let app = Endpoint { backend, session, port: 12, principal: 13, authority: 23 };
+    let epoch = app.epoch();
+    let pair = Body::new(&[0x82]).reference(3, epoch).reference(1, epoch);
+    if session[..8] != 3u64.to_le_bytes()
+        || app.submit(1, &app.request(1, b"::ea::core::ipc_connect", pair), false) != Some(true)
+    {
+        return false;
+    }
+    let mut update = [0; 28];
+    update[..4].copy_from_slice(b"BUF1");
+    update[12..20].copy_from_slice(MESSAGE);
+    let mut reply = [0; 128];
+    if app.exchange(&update, &mut reply) != Some(1) || reply[0] != 1 {
+        return false;
+    }
+    #[cfg(feature = "domain-ipc-test")]
+    if !check_send_limits(&app) {
+        return false;
+    }
+    let serial = if cfg!(feature = "domain-ipc-test") { 4 } else { 2 };
+    let data = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
+    app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data), false) == Some(true)
+}
+
+#[cfg(feature = "domain-ipc-test")]
+fn check_send_limits(app: &Endpoint) -> bool {
+    let epoch = app.epoch();
+    let large = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 9]);
+    let wrong = Body::new(&[0x81]).reference(21, epoch);
+    app.submit(2, &app.request(2, b"::ea::core::ipc_send", large), false) == Some(false)
+        && app.submit(3, &app.request(3, b"::ea::core::ipc_receive", wrong), false) == Some(false)
+}
+
+#[cfg(feature = "system-process-ipc")]
+pub fn receive(backend: u32, session: [u8; 16]) -> bool {
+    let parent = Endpoint { backend, session, port: 11, principal: 1, authority: 24 };
+    #[cfg(feature = "system-process-test")]
+    {
+        let epoch = parent.epoch();
+        let reverse = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
+        let attempt = parent.request(1, b"::ea::core::ipc_send", reverse);
+        if parent.submit(1, &attempt, false) != Some(false) {
+            return false;
+        }
+    }
+    let first = if cfg!(feature = "system-process-test") { 2 } else { 1 };
+    for serial in first..=23 {
+        let channel = Body::new(&[0x81]).reference(21, parent.epoch());
+        let request = parent.request(serial, b"::ea::core::ipc_receive", channel);
+        match parent.submit(serial, &request, true) {
+            Some(true) => return true,
+            Some(false) => continue,
+            None => return false,
+        }
+    }
+    false
+}

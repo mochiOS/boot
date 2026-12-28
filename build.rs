@@ -62,6 +62,9 @@ fn main() {
         {
             println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_query=1");
         }
+        if std::env::var_os("CARGO_FEATURE_DOMAIN_IPC").is_some() {
+            println!("cargo:rustc-link-arg-bin=domain-bootstrap=--defsym=__system_query=1");
+        }
         for (feature, binaries) in [
             ("SYSTEM_DOMAIN", &["mochios-system"][..]),
             ("MDRIVER_PROBE", &["mdriver-probe"][..]),

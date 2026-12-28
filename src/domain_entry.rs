@@ -3,6 +3,10 @@
 
 use core::panic::PanicInfo;
 mod domain_hypercall;
+#[cfg(feature = "domain-ipc")]
+mod domain_frame;
+#[cfg(feature = "domain-ipc")]
+mod domain_ipc;
 use domain_hypercall::{halt_forever, invoke};
 use mnu_abi::hypervisor::{
     DomainBootInfo, HypercallNumber, ShutdownReason, HYPERVISOR_BACKEND_AMD_SVM,
@@ -30,6 +34,10 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
             0,
         )
     };
+    #[cfg(feature = "domain-ipc")]
+    if !domain_ipc::send(boot_info.hypervisor_backend) {
+        invalid_boot_info(boot_info.hypervisor_backend);
+    }
     // 停止試験では自発的に終了せず、次の実行権を返し続ける。
     #[cfg(feature = "domain-resident")]
     loop {
