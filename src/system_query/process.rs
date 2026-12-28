@@ -47,6 +47,10 @@ pub(super) fn run(channel: Channel) -> bool {
 
         unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
     }
+    #[cfg(feature = "system-process-share")]
+    if !super::domain_ipc::map_share(channel.backend, channel.session) {
+        return false;
+    }
     #[cfg(feature = "system-process-ipc-cancel")]
     return terminate_unread(channel);
 
@@ -149,6 +153,10 @@ fn stop_child(channel: Channel, _thread: &Body) -> bool {
         let ended = stopped && submit(channel, 19, CONTROL, TERMINATE, &child)
             && expect(channel, 20, CONTROL, TERMINATE, &child, DENIED)
             && expect(channel, 21, INITIAL_THREAD, THREAD, _thread, DENIED);
+        #[cfg(feature = "system-process-share")]
+        if !super::domain_ipc::restored() {
+            return false;
+        }
         return ended && report(b"IPM process control committed\n");
     }
     #[cfg(not(feature = "system-process-test"))]

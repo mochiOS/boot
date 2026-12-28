@@ -101,6 +101,9 @@ pub fn offer(backend: u32) -> bool {
         return false;
     }
 
+    #[cfg(feature = "domain-share-test")]
+    mark_window(0x30);
+
     // 申請だけを行う。受理されても System に公開済みとはみなさない。
     let request = |serial, generation, recipient, rights| {
         let args = Body::new(&[0x83]).reference(22, generation).reference(recipient, epoch).number(rights);
@@ -130,6 +133,56 @@ pub fn offer(backend: u32) -> bool {
         return false;
     }
     true
+}
+
+// 全ページの両端を区別し、途中のページだけが入れ替わっても検出する。
+#[cfg(any(feature = "domain-share-test", all(feature = "system-process-share", feature = "system-process-test")))]
+fn mark_window(tag: u8) {
+    for (index, offset) in [0, 4095, 4096, 8191, 8192, 12287].into_iter().enumerate() {
+        unsafe { ((0x32000 + offset) as *mut u8).write_volatile(tag + index as u8) };
+    }
+}
+
+#[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+fn matches_window(tag: u8) -> bool {
+    [0, 4095, 4096, 8191, 8192, 12287].into_iter().enumerate().all(|(index, offset)| {
+        unsafe { ((0x32000 + offset) as *const u8).read_volatile() == tag + index as u8 }
+    })
+}
+
+#[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+pub fn restored() -> bool {
+    matches_window(0xa0)
+}
+
+#[cfg(feature = "system-process-share")]
+pub fn map_share(backend: u32, session: [u8; 16]) -> bool {
+    let system = Endpoint { backend, session, port: 11, principal: 1, authority: 29 };
+    let epoch = system.epoch();
+    let request = |serial, length, rights| {
+        let args = Body::new(&[0x86]).reference(3, epoch).reference(22, epoch)
+            .number(0x32000).number(0).number(length).number(rights);
+        system.submit(serial, &system.request(serial, b"::ea::core::memory_map", args), false)
+    };
+
+    #[cfg(feature = "system-process-test")]
+    {
+        mark_window(0xa0);
+        return request(1, 12288, 3) == Some(false) && request(2, 4096, 1) == Some(false)
+            && restored() && request(3, 12288, 1) == Some(true) && matches_window(0x30)
+            && request(4, 12288, 1) == Some(false);
+    }
+    #[cfg(not(feature = "system-process-test"))]
+    {
+        // 送信側が先に実行されるとは限らない。未受理の場合だけ次の番号で申請する。
+        for serial in 1..=23 {
+            match request(serial, 12288, 1) {
+                Some(false) => continue,
+                result => return result == Some(true),
+            }
+        }
+        false
+    }
 }
 
 #[cfg(feature = "domain-ipc")]

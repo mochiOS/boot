@@ -15,7 +15,7 @@ const RECEIVE: u64 = 0x4541_0101;
 const PREFIX: usize = 16;
 #[path = "domain_frame.rs"]
 mod domain_frame;
-#[cfg(feature = "system-process-ipc")]
+#[cfg(any(feature = "system-process-ipc", feature = "system-process-share"))]
 #[path = "domain_ipc.rs"]
 mod domain_ipc;
 use domain_frame::{Body, HEADER, header};
