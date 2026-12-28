@@ -64,6 +64,10 @@ pub(super) fn run(channel: Channel) -> bool {
     if !super::domain_ipc::map_share(channel.backend, channel.session) {
         return false;
     }
+    #[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+    if !report(b"IPM application mapping reference verified once\n") {
+        return false;
+    }
     #[cfg(feature = "system-process-ipc-cancel")]
     return terminate_unread(channel);
 

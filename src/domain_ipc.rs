@@ -58,6 +58,28 @@ impl Endpoint {
             .append(&[0xf6]).reference(self.session[0], 1).append(&args)
     }
 
+    // 初回応答の参照は同じ要求の再送でも状態照会でも開示しない。
+    #[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+    fn check_mapping_replay(&self, serial: u8, seq: u8, request: &[u8], result: Body) -> Option<()> {
+        let expected = result.append(&[2, 1, 0, 0xf6]);
+        let status = Body::new(&[0x83]).reference(self.port, self.epoch()).append(&[serial, 0xf4]);
+        let mut query = [0; 128];
+        query[..HEADER].copy_from_slice(&header(2, status.len() as u8, seq));
+        query[HEADER..HEADER + status.len()].copy_from_slice(&status);
+
+        let mut reply = [0; 128];
+        for frame in [request, &query[..HEADER + status.len()]] {
+            let len = self.exchange(frame, &mut reply)?;
+            if len != HEADER + expected.len() || reply[..HEADER] != header(5, expected.len() as u8, seq)
+                || reply[HEADER..len] != expected[..]
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(any(feature = "domain-share", feature = "domain-ipc", feature = "system-process-ipc"))]
     fn submit(&self, serial: u8, request: &Body, delivery: bool) -> Option<bool> {
         self.submit_result(serial, request, delivery, &[0xf6])
     }
@@ -87,6 +109,11 @@ impl Endpoint {
             [0, 2, 1, 0xf6] if !received => false,
             _ => return None,
         };
+        #[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+        if accepted && value != [0xf6] {
+            self.check_mapping_replay(serial, seq, &wire[..size], result)?;
+        }
+
         let ack = Body::new(&[0x82]).reference(self.port, self.epoch()).append(&[serial]);
         wire[..HEADER].copy_from_slice(&header(7, ack.len() as u8, seq + 1));
         wire[HEADER..HEADER + ack.len()].copy_from_slice(&ack);
@@ -167,7 +194,8 @@ pub fn map_share(backend: u32, session: [u8; 16]) -> bool {
         let receiver = Endpoint { authority, ..system };
         let args = Body::new(&[0x86]).reference(3, epoch).reference(22, generation)
             .number(0x32000).number(0).number(length).number(rights);
-        receiver.submit(serial, &receiver.request(serial, b"::ea::core::memory_map", args), false)
+        let mapping = Body::new(&[]).reference(30, epoch);
+        receiver.submit_result(serial, &receiver.request(serial, b"::ea::core::memory_map", args), false, &mapping)
     };
     let accept = |serial| request(serial, system.authority, epoch, 12288, 1);
 
