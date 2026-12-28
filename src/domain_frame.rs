@@ -29,6 +29,16 @@ impl Body {
         }
     }
 
+    // 24 バイト以上の操作名は長さを次の 1 バイトに分ける。本文は最大 104 バイト。
+    pub(super) fn operation(self, name: &[u8]) -> Self {
+        let len = u8::try_from(name.len()).expect("operation exceeds frame");
+        if len < 24 {
+            self.append(&[0x60 + len]).append(name)
+        } else {
+            self.append(&[0x78, len]).append(name)
+        }
+    }
+
     pub(super) fn reference(self, id: u8, generation: u64) -> Self {
         self.append(&[0x82]).number(id.into()).number(generation)
     }

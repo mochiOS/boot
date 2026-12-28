@@ -225,11 +225,10 @@ mod operations {
 
     fn submit(scope: (u8, u64), serial: u8, authority: (u8, u64), name: &[u8], args: [u8; 2]) -> Body {
         // 操作名は固定の短い文字列。主体と返信先には mBoot のドメイン世代を用いる。
-        assert!(name.len() < 24);
         Body::new(&[0x8a])
             .reference(scope.0, scope.1)
-            .append(&[serial, 0, 0x60 + name.len() as u8])
-            .append(name)
+            .append(&[serial, 0])
+            .operation(name)
             .append(&[1])
             .reference(1, 1)
             .reference(authority.0, authority.1)
@@ -290,13 +289,8 @@ fn submit(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &
 fn expect(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body, result: [u8; 3]) -> bool {
     let epoch = channel.epoch();
     let request = Body::new(&[0x8a]).reference(PORT as u8, epoch)
-        .append(&[serial, 0]);
-    let request = if operation.len() < 24 {
-        request.append(&[0x60 + operation.len() as u8])
-    } else {
-        request.append(&[0x78, operation.len() as u8])
-    };
-    let request = request.append(operation).append(&[1]).reference(1, 1)
+        .append(&[serial, 0]).operation(operation)
+        .append(&[1]).reference(1, 1)
         .reference(authority, epoch).append(&[0xf6]).reference(1, 1).append(args);
     let expected = Body::new(&[0x83, 0, 1, 0x86]).reference(PORT as u8, epoch)
         .append(&[serial]).append(&result).append(&[0xf6]);

@@ -53,7 +53,7 @@ impl Endpoint {
     fn request(&self, serial: u8, operation: &[u8], args: Body) -> Body {
         let epoch = self.epoch();
         Body::new(&[0x8a]).reference(self.port, epoch)
-            .append(&[serial, 0, 0x60 + operation.len() as u8]).append(operation)
+            .append(&[serial, 0]).operation(operation)
             .append(&[1]).reference(self.principal, 1).reference(self.authority, epoch)
             .append(&[0xf6]).reference(self.session[0], 1).append(&args)
     }
@@ -114,7 +114,7 @@ pub fn send(backend: u32) -> bool {
     if !check_send_limits(&app) {
         return false;
     }
-    let serial = if cfg!(feature = "domain-ipc-test") { 4 } else { 2 };
+    let serial = if cfg!(feature = "domain-ipc-test") { 5 } else { 2 };
     let data = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
     app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data), false) == Some(true)
 }
@@ -124,8 +124,11 @@ fn check_send_limits(app: &Endpoint) -> bool {
     let epoch = app.epoch();
     let large = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 9]);
     let wrong = Body::new(&[0x81]).reference(21, epoch);
+    // 送信バッファを System に読み取り専用で共有する権限は付与していない。
+    let share = Body::new(&[0x83]).reference(22, 1).reference(1, 1).number(1);
     app.submit(2, &app.request(2, b"::ea::core::ipc_send", large), false) == Some(false)
         && app.submit(3, &app.request(3, b"::ea::core::ipc_receive", wrong), false) == Some(false)
+        && app.submit(4, &app.request(4, b"::ea::core::memory_share", share), false) == Some(false)
 }
 
 #[cfg(feature = "system-process-ipc-cancel")]
