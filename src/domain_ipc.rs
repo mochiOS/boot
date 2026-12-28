@@ -85,6 +85,12 @@ impl Endpoint {
     }
 
     fn submit_result(&self, serial: u8, request: &Body, delivery: bool, value: &[u8]) -> Option<bool> {
+        let accepted = self.issue(serial, request, delivery, value)?;
+        self.acknowledge(serial)?;
+        Some(accepted)
+    }
+
+    fn issue(&self, serial: u8, request: &Body, delivery: bool, value: &[u8]) -> Option<bool> {
         let seq = serial * 2 - 1;
         let mut wire = [0; 128];
         wire[..HEADER].copy_from_slice(&header(1, request.len() as u8, seq));
@@ -114,12 +120,39 @@ impl Endpoint {
             self.check_mapping_replay(serial, seq, &wire[..size], result)?;
         }
 
+        Some(accepted)
+    }
+
+    fn expect_reply(&self, kind: u8, seq: u8, body: &Body, expected: &[u8]) -> Option<()> {
+        let mut wire = [0; 128];
+        wire[..HEADER].copy_from_slice(&header(kind, body.len() as u8, seq));
+        wire[HEADER..HEADER + body.len()].copy_from_slice(body);
+
+        let mut response = [0; 128];
+        let len = self.exchange(&wire[..HEADER + body.len()], &mut response)?;
+        (len == HEADER + expected.len() && response[..HEADER] == header(5, expected.len() as u8, seq)
+            && &response[HEADER..len] == expected).then_some(())
+    }
+
+    fn acknowledge(&self, serial: u8) -> Option<()> {
         let ack = Body::new(&[0x82]).reference(self.port, self.epoch()).append(&[serial]);
-        wire[..HEADER].copy_from_slice(&header(7, ack.len() as u8, seq + 1));
-        wire[HEADER..HEADER + ack.len()].copy_from_slice(&ack);
-        let len = self.exchange(&wire[..HEADER + ack.len()], &mut response)?;
-        (len == HEADER + 4 && response[..HEADER] == header(5, 4, seq + 1)
-            && response[HEADER..len] == [0x83, 0, 3, 0]).then_some(accepted)
+        self.expect_reply(7, serial * 2, &ack, &[0x83, 0, 3, 0])
+    }
+
+    // 子の終了後も受領済みの記録だけを返す。ACK 後には再送でも復元しない。
+    #[cfg(all(feature = "system-process-ipc", feature = "system-process-test", not(feature = "system-process-ipc-cancel")))]
+    fn check_retired_delivery(&self, serial: u8, request: &Body) -> Option<()> {
+        let epoch = self.epoch();
+        let status = Body::new(&[0x83]).reference(self.port, epoch).append(&[serial, 0xf5]);
+        let result = Body::new(&[0x83, 0, 1, 0x86]).reference(self.port, epoch)
+            .append(&[serial, 2, 1, 0, 0xf6]);
+        let absent = [0x83, 1, 0, 0xf6];
+
+        self.expect_reply(2, 48, &status, &result)?;
+        self.expect_reply(1, 49, request, &result)?;
+        self.acknowledge(serial)?;
+        self.expect_reply(2, 50, &status, &absent)?;
+        self.expect_reply(1, 51, request, &absent)
     }
 }
 
@@ -293,7 +326,7 @@ pub fn closed(backend: u32, session: [u8; 16], serial: u8) -> bool {
 }
 
 #[cfg(all(feature = "system-process-ipc", not(feature = "system-process-ipc-cancel")))]
-pub fn receive(backend: u32, session: [u8; 16]) -> bool {
+pub fn receive(backend: u32, session: [u8; 16], after_delivery: impl FnOnce() -> bool) -> bool {
     let parent = Endpoint { backend, session, port: 11, principal: 1, authority: 24 };
     #[cfg(feature = "system-process-test")]
     {
@@ -308,11 +341,27 @@ pub fn receive(backend: u32, session: [u8; 16]) -> bool {
     for serial in first..=23 {
         let channel = Body::new(&[0x81]).reference(21, parent.epoch());
         let request = parent.request(serial, b"::ea::core::ipc_receive", channel);
-        match parent.submit(serial, &request, true) {
-            Some(true) => return true,
+        // 試験時だけ成功した受信の ACK を子の終了後まで保留する。
+        #[cfg(feature = "system-process-test")]
+        let result = parent.issue(serial, &request, true, &[0xf6]);
+        #[cfg(not(feature = "system-process-test"))]
+        let result = parent.submit(serial, &request, true);
+
+        match result {
+            Some(true) => {}
+            #[cfg(feature = "system-process-test")]
+            Some(false) if parent.acknowledge(serial).is_none() => return false,
             Some(false) => continue,
             None => return false,
         }
+
+        if !after_delivery() {
+            return false;
+        }
+        #[cfg(feature = "system-process-test")]
+        return parent.check_retired_delivery(serial, &request).is_some();
+        #[cfg(not(feature = "system-process-test"))]
+        return true;
     }
     false
 }

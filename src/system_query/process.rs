@@ -72,12 +72,10 @@ pub(super) fn run(channel: Channel) -> bool {
     return terminate_unread(channel);
 
     #[cfg(all(feature = "system-process-ipc", not(feature = "system-process-ipc-cancel")))]
-    if !super::domain_ipc::receive(channel.backend, channel.session)
-        || !report(b"IPM application message received\n")
-    {
-        return false;
-    }
-    #[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-cancel")))]
+    return super::domain_ipc::receive(channel.backend, channel.session, || {
+        report(b"IPM application message received\n") && stop_child(channel, &thread)
+    });
+    #[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc")))]
     return stop_child(channel, &thread);
     #[cfg(not(feature = "system-process-control"))]
     true
