@@ -20,7 +20,7 @@ mod input_page;
 mod domain_hypercall;
 #[cfg(target_arch = "x86_64")]
 mod system_code;
-#[cfg(all(feature = "system-query", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "system-query", feature = "system-transfer"), target_arch = "x86_64"))]
 mod system_query;
 
 #[cfg(target_arch = "aarch64")]
@@ -122,7 +122,7 @@ pub unsafe extern "sysv64" fn domain_entry(domain_info_ptr: *const DomainBootInf
     if mnu::hypervisor_guest::invoke(HypercallNumber::Ready, 0, 0, 0) != HYPERCALL_SUCCESS {
         halt()
     }
-    #[cfg(feature = "system-query")]
+    #[cfg(any(feature = "system-query", feature = "system-transfer"))]
     if !system_query::check(domain_info.hypervisor_backend) {
         halt()
     }

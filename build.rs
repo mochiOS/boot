@@ -55,7 +55,9 @@ fn main() {
         } else {
             "domain.ld"
         };
-        if std::env::var_os("CARGO_FEATURE_SYSTEM_QUERY").is_some() {
+        if std::env::var_os("CARGO_FEATURE_SYSTEM_TRANSFER").is_some() {
+            println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_transfer=1");
+        } else if std::env::var_os("CARGO_FEATURE_SYSTEM_QUERY").is_some() {
             println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_query=1");
         }
         for (feature, binaries) in [

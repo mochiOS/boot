@@ -2,25 +2,33 @@ use crate::domain_hypercall::invoke_raw;
 use mnu_abi::hypervisor::{HypercallNumber, HYPERCALL_SUCCESS};
 
 const MAILBOX: *mut u8 = 0x30000 as *mut u8;
+#[cfg(all(feature = "system-transfer", feature = "system-query"))]
+compile_error!("System の照会と移転は別々の起動構成が必要です");
+#[cfg(feature = "system-transfer")]
+const PORT: u64 = 11;
+#[cfg(feature = "system-query")]
 const PORT: u64 = 17;
 const SEND_WAIT: u64 = 0x4541_010a;
 const RECEIVE: u64 = 0x4541_0101;
 const PREFIX: usize = 16;
 const HEADER: usize = 24;
 
+#[cfg(feature = "system-query")]
 const QUERY: u8 = 21;
+#[cfg(feature = "system-query")]
 const STATUS: u8 = 2;
+#[cfg(feature = "system-query")]
 const EMPTY: &[u8] = &[0x83, 1, 0, 0xf6];
 
-// 起動時の操作と試験の最長要求は、二つの世代が各 9 バイトの場合も 58 バイト。
+// 世代番号が最大幅でも、移転を含む要求はフレームの本文に収まる。
 struct Body {
-    bytes: [u8; 64],
+    bytes: [u8; 128 - HEADER],
     len: usize,
 }
 
 impl Body {
     fn new(prefix: &[u8]) -> Self {
-        Self { bytes: [0; 64], len: 0 }.append(prefix)
+        Self { bytes: [0; 128 - HEADER], len: 0 }.append(prefix)
     }
 
     fn append(mut self, bytes: &[u8]) -> Self {
@@ -133,6 +141,15 @@ pub fn check(backend: u32) -> bool {
         return false;
     }
     let channel = Channel { backend, session };
+    #[cfg(feature = "system-transfer")]
+    return transfer::run(channel);
+
+    #[cfg(feature = "system-query")]
+    query(channel)
+}
+
+#[cfg(feature = "system-query")]
+fn query(channel: Channel) -> bool {
     let status = Body::new(&[0x83]).reference(QUERY, channel.epoch()).append(&[1, 0xf4]);
     if !exchange(channel, STATUS, 1, &status, EMPTY) {
         return false;
@@ -300,3 +317,6 @@ mod probe {
             && (session.replaying() || report(b"IPM signed query verified\n"))
     }
 }
+
+#[cfg(feature = "system-transfer")]
+mod transfer;
