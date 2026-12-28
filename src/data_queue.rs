@@ -53,12 +53,28 @@ pub fn serve(
         let success = wait(info, index, slot, if read { size + 1 } else { 1 });
         if success && read {
             unsafe { core::ptr::copy_nonoverlapping(DATA_GPA as *const u8, DATA, size as usize) };
+            #[cfg(any(feature = "domain-readback-test", feature = "domain-disclosure-test"))]
+            change_test_response(serial, lba, size);
         }
         // 次の許可まで専用 VM を休止する。
         let result =
             unsafe { invoke_raw(info.hypervisor_backend, REPORT, serial, success as u64, epoch) };
         if !success || result != HYPERCALL_SUCCESS {
             return Err(Error::IoFailed);
+        }
+    }
+}
+
+// 試験用 VM の応答だけを変更する。媒体と完了報告は正常なままにする。
+#[cfg(any(feature = "domain-readback-test", feature = "domain-disclosure-test"))]
+fn change_test_response(serial: u64, lba: u64, size: u32) {
+    let target = if cfg!(feature = "domain-readback-test") { 15 } else { 16 };
+    if serial == target && lba == SECTORS - 16 && size == 512 {
+        // 確定前は末尾の余白、開示前は返却対象の先頭で照合を確認する。
+        let offset = if target == 15 { 511 } else { 0 };
+        unsafe {
+            let byte = DATA.add(offset);
+            write_volatile(byte, read_volatile(byte) ^ 1);
         }
     }
 }
