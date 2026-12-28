@@ -159,24 +159,34 @@ pub fn restored() -> bool {
 pub fn map_share(backend: u32, session: [u8; 16]) -> bool {
     let system = Endpoint { backend, session, port: 11, principal: 1, authority: 29 };
     let epoch = system.epoch();
-    let request = |serial, length, rights| {
-        let args = Body::new(&[0x86]).reference(3, epoch).reference(22, epoch)
+    let request = |serial, authority, generation, length, rights| {
+        let receiver = Endpoint { authority, ..system };
+        let args = Body::new(&[0x86]).reference(3, epoch).reference(22, generation)
             .number(0x32000).number(0).number(length).number(rights);
-        system.submit(serial, &system.request(serial, b"::ea::core::memory_map", args), false)
+        receiver.submit(serial, &receiver.request(serial, b"::ea::core::memory_map", args), false)
     };
+    let accept = |serial| request(serial, system.authority, epoch, 12288, 1);
 
     #[cfg(feature = "system-process-test")]
     {
         mark_window(0xa0);
-        return request(1, 12288, 3) == Some(false) && request(2, 4096, 1) == Some(false)
-            && restored() && request(3, 12288, 1) == Some(true) && matches_window(0x30)
-            && request(4, 12288, 1) == Some(false);
+        let stale = if epoch == 1 { 2 } else { 1 };
+        let denied = request(1, 29, epoch, 12288, 3) == Some(false)
+            && request(2, 29, epoch, 4096, 1) == Some(false)
+            && request(3, 27, epoch, 12288, 1) == Some(false)
+            && request(4, 29, stale, 12288, 1) == Some(false)
+            && request(5, 29, epoch, 12288, 5) == Some(false);
+
+        // 最初の正しい要求では試験用の照合値が一致しない。元のページが残ることを確認する。
+        return denied && restored() && accept(6) == Some(false) && restored()
+            && accept(7) == Some(true) && matches_window(0x30)
+            && accept(8) == Some(false) && matches_window(0x30);
     }
     #[cfg(not(feature = "system-process-test"))]
     {
         // 送信側が先に実行されるとは限らない。未受理の場合だけ次の番号で申請する。
         for serial in 1..=23 {
-            match request(serial, 12288, 1) {
+            match accept(serial) {
                 Some(false) => continue,
                 result => return result == Some(true),
             }
