@@ -4,6 +4,10 @@ const PROCESS: &[u8] = b"::ea::core::process_create";
 const THREAD: &[u8] = b"::ea::core::thread_create";
 const CREATE: u8 = 14;
 const INITIAL_THREAD: u8 = 17;
+#[cfg(feature = "system-process-control")]
+const CONTROL: u8 = 19;
+#[cfg(feature = "system-process-control")]
+const TERMINATE: &[u8] = b"::ea::core::process_terminate";
 
 pub(super) fn run(channel: Channel) -> bool {
     // 親、署名済みの VM 構成、初期コード。アプリの保存領域には触れない。
@@ -25,13 +29,16 @@ pub(super) fn run(channel: Channel) -> bool {
     if !report(b"IPM initial thread committed\n") {
         return false;
     }
-    #[cfg(feature = "system-process-ipc")]
+    #[cfg(feature = "system-process-ipc-cancel")]
+    return terminate_unread(channel);
+
+    #[cfg(all(feature = "system-process-ipc", not(feature = "system-process-ipc-cancel")))]
     if !super::domain_ipc::receive(channel.backend, channel.session)
         || !report(b"IPM application message received\n")
     {
         return false;
     }
-    #[cfg(feature = "system-process-control")]
+    #[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-cancel")))]
     return stop_child(channel, &thread);
     #[cfg(not(feature = "system-process-control"))]
     true
@@ -66,11 +73,24 @@ fn check_limits(channel: Channel, process: &Body, thread: &Body) -> bool {
         && report(b"IPM process limits verified\n")
 }
 
-#[cfg(feature = "system-process-control")]
+#[cfg(feature = "system-process-ipc-cancel")]
+fn terminate_unread(channel: Channel) -> bool {
+    use crate::domain_hypercall::invoke;
+    use mnu_abi::hypervisor::HypercallNumber;
+
+    // 子へ実行機会を渡す。未配信の証明は IPM の送出記録と停止結果で行う。
+    for _ in 0..64 {
+        unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
+    let child = Body::new(&[0x81]).reference(13, 1);
+    submit(channel, 3, CONTROL, TERMINATE, &child)
+        && super::domain_ipc::closed(channel.backend, channel.session)
+        && report(b"IPM process control committed\n")
+}
+
+#[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-cancel")))]
 fn stop_child(channel: Channel, _thread: &Body) -> bool {
-    const CONTROL: u8 = 19;
     const SUSPEND: &[u8] = b"::ea::core::execution_suspend";
-    const TERMINATE: &[u8] = b"::ea::core::process_terminate";
     let child = Body::new(&[0x81]).reference(13, 1);
 
     #[cfg(not(feature = "system-process-test"))]

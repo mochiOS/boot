@@ -128,7 +128,15 @@ fn check_send_limits(app: &Endpoint) -> bool {
         && app.submit(3, &app.request(3, b"::ea::core::ipc_receive", wrong), false) == Some(false)
 }
 
-#[cfg(feature = "system-process-ipc")]
+#[cfg(feature = "system-process-ipc-cancel")]
+pub fn closed(backend: u32, session: [u8; 16]) -> bool {
+    let parent = Endpoint { backend, session, port: 11, principal: 1, authority: 24 };
+    let channel = Body::new(&[0x81]).reference(21, parent.epoch());
+    let request = parent.request(1, b"::ea::core::ipc_receive", channel);
+    parent.submit(1, &request, true) == Some(false)
+}
+
+#[cfg(all(feature = "system-process-ipc", not(feature = "system-process-ipc-cancel")))]
 pub fn receive(backend: u32, session: [u8; 16]) -> bool {
     let parent = Endpoint { backend, session, port: 11, principal: 1, authority: 24 };
     #[cfg(feature = "system-process-test")]
