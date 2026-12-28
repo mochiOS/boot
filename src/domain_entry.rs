@@ -3,9 +3,9 @@
 
 use core::panic::PanicInfo;
 mod domain_hypercall;
-#[cfg(feature = "domain-ipc")]
+#[cfg(any(feature = "domain-ipc", feature = "domain-share"))]
 mod domain_frame;
-#[cfg(feature = "domain-ipc")]
+#[cfg(any(feature = "domain-ipc", feature = "domain-share"))]
 mod domain_ipc;
 use domain_hypercall::{halt_forever, invoke};
 use mnu_abi::hypervisor::{
@@ -37,6 +37,23 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
     #[cfg(feature = "domain-ipc")]
     if !domain_ipc::send(boot_info.hypervisor_backend) {
         invalid_boot_info(boot_info.hypervisor_backend);
+    }
+    #[cfg(feature = "domain-share")]
+    if !domain_ipc::offer(boot_info.hypervisor_backend) {
+        invalid_boot_info(boot_info.hypervisor_backend);
+    }
+    #[cfg(feature = "domain-share-test")]
+    {
+        let verified = b"Application share limits verified\n";
+        unsafe {
+            invoke(
+                boot_info.hypervisor_backend,
+                HypercallNumber::ConsoleWrite,
+                verified.as_ptr() as u64,
+                verified.len() as u64,
+                0,
+            )
+        };
     }
     // 未配信のまま、署名済みの自分の入口に対する書き込みを試す。
     #[cfg(feature = "domain-ipc-fault")]

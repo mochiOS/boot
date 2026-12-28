@@ -39,6 +39,14 @@ pub(super) fn run(channel: Channel) -> bool {
     if !report(b"IPM initial thread committed\n") {
         return false;
     }
+    // 試験時だけ子に実行機会を渡す。成否は両端の受領記録で確認する。
+    #[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
+    for _ in 0..64 {
+        use crate::domain_hypercall::invoke;
+        use mnu_abi::hypervisor::HypercallNumber;
+
+        unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
     #[cfg(feature = "system-process-ipc-cancel")]
     return terminate_unread(channel);
 

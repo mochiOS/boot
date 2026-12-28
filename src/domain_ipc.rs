@@ -92,6 +92,46 @@ impl Endpoint {
     }
 }
 
+#[cfg(feature = "domain-share")]
+pub fn offer(backend: u32) -> bool {
+    let session = unsafe { PAGE.cast::<[u8; 16]>().read_volatile() };
+    let app = Endpoint { backend, session, port: 12, principal: 13, authority: 27 };
+    let epoch = app.epoch();
+    if session[..8] != 3u64.to_le_bytes() || epoch == 0 {
+        return false;
+    }
+
+    // 申請だけを行う。受理されても System に公開済みとはみなさない。
+    let request = |serial, generation, recipient, rights| {
+        let args = Body::new(&[0x83]).reference(22, generation).reference(recipient, epoch).number(rights);
+        app.submit(serial, &app.request(serial, b"::ea::core::memory_share", args), false)
+    };
+    #[cfg(feature = "domain-share-test")]
+    if request(1, if epoch == 1 { 2 } else { 1 }, 1, 1) != Some(false)
+        || request(2, epoch, 4, 1) != Some(false)
+        || request(3, epoch, 1, 3) != Some(false)
+    {
+        return false;
+    }
+    #[cfg(feature = "domain-share-test")]
+    {
+        let sender = Endpoint { backend, session, port: 12, principal: 13, authority: 23 };
+        let args = Body::new(&[0x83]).reference(22, epoch).reference(1, epoch).number(1);
+        if sender.submit(4, &sender.request(4, b"::ea::core::memory_share", args), false) != Some(false) {
+            return false;
+        }
+    }
+    let serial = if cfg!(feature = "domain-share-test") { 5 } else { 1 };
+    if request(serial, epoch, 1, 1) != Some(true) {
+        return false;
+    }
+    #[cfg(feature = "domain-share-test")]
+    if request(serial + 1, epoch, 1, 1) != Some(false) {
+        return false;
+    }
+    true
+}
+
 #[cfg(feature = "domain-ipc")]
 pub fn send(backend: u32) -> bool {
     let session = unsafe { PAGE.cast::<[u8; 16]>().read_volatile() };
