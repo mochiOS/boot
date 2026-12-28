@@ -280,12 +280,12 @@ mod window;
 #[cfg(feature = "system-process")]
 mod process;
 
-#[cfg(any(feature = "system-window", feature = "system-process-control"))]
+#[cfg(any(feature = "system-transfer", feature = "system-process-control"))]
 fn submit(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body) -> bool {
     expect(channel, serial, authority, operation, args, [2, 1, 0])
 }
 
-#[cfg(any(feature = "system-window", feature = "system-process-control", feature = "system-process-test"))]
+#[cfg(any(feature = "system-transfer", feature = "system-allocate-test", feature = "system-process-control", feature = "system-process-test"))]
 fn expect(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body, result: [u8; 3]) -> bool {
     expect_value(channel, serial, authority, operation, args, result, &[0xf6])
 }
@@ -306,11 +306,14 @@ fn expect_value(channel: Channel, serial: u8, authority: u8, operation: &[u8], a
     if !exchange(channel, 1, sequence, &request, &expected) {
         return false;
     }
-    #[cfg(feature = "system-process-test")]
+    #[cfg(any(feature = "system-process-test", feature = "system-allocate-test"))]
     if value != [0xf6] {
         let replay = Body::new(&[0x83, 0, 1, 0x86]).reference(PORT as u8, epoch)
             .append(&[serial]).append(&result).append(&[0xf6]);
-        if !exchange(channel, 1, sequence, &request, &replay) {
+        let status = Body::new(&[0x83]).reference(PORT as u8, epoch).append(&[serial, 0xf5]);
+        if !exchange(channel, 1, sequence, &request, &replay)
+            || !exchange(channel, 2, sequence, &status, &replay)
+        {
             return false;
         }
     }

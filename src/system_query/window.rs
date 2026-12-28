@@ -1,4 +1,6 @@
-use super::{report, submit, Body, Channel};
+use super::{report, Body, Channel};
+#[cfg(feature = "system-transfer")]
+use super::submit;
 #[cfg(feature = "system-allocate-test")]
 use super::expect;
 
@@ -13,6 +15,15 @@ const AUTHORITY: u8 = 8;
 const STOP: u8 = 10;
 
 #[cfg(feature = "system-allocate")]
+const ALLOCATE: &[u8] = b"::ea::core::memory_allocate";
+
+#[cfg(feature = "system-allocate")]
+fn allocate(channel: Channel, serial: u8, args: &Body) -> bool {
+    let region = Body::new(&[]).reference(13, channel.epoch());
+    super::expect_value(channel, serial, AUTHORITY, ALLOCATE, args, [2, 1, 0], &region)
+}
+
+#[cfg(feature = "system-allocate")]
 pub(super) fn run(channel: Channel) -> bool {
     // 所有者、資源世代、開始位置、全長、専有指定を一つの要求に固定する。
     let args = Body::new(&[0x85]).reference(1, 1).reference(1, 1)
@@ -24,7 +35,7 @@ pub(super) fn run(channel: Channel) -> bool {
     }
 
     #[cfg(not(feature = "system-allocate-test"))]
-    if !submit(channel, 1, AUTHORITY, b"::ea::core::memory_allocate", &args) {
+    if !allocate(channel, 1, &args) {
         return false;
     }
 
@@ -33,7 +44,6 @@ pub(super) fn run(channel: Channel) -> bool {
 
 #[cfg(feature = "system-allocate-test")]
 fn verify_limits(channel: Channel, valid: &Body) -> bool {
-    const ALLOCATE: &[u8] = b"::ea::core::memory_allocate";
     const DENIED: [u8; 3] = [0, 2, 1];
 
     // 所有者、資源世代、範囲、専有指定を個別に変更しても発行枠を消費しない。
@@ -53,7 +63,7 @@ fn verify_limits(channel: Channel, valid: &Body) -> bool {
     }
 
     // 応答を回収した後も、新しい通番で同じ予約を取得できない。
-    submit(channel, 6, AUTHORITY, ALLOCATE, valid)
+    allocate(channel, 6, valid)
         && expect(channel, 7, AUTHORITY, ALLOCATE, valid, DENIED)
         && report(b"IPM allocation limits verified\n")
 }
