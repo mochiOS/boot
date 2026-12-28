@@ -30,6 +30,18 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
             0,
         )
     };
+    // 停止試験では自発的に終了せず、次の実行権を返し続ける。
+    #[cfg(feature = "domain-resident")]
+    loop {
+        unsafe { invoke(boot_info.hypervisor_backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
+
+    #[cfg(not(feature = "domain-resident"))]
+    complete(boot_info)
+}
+
+#[cfg(not(feature = "domain-resident"))]
+fn complete(boot_info: &DomainBootInfo) -> ! {
     let _ = unsafe {
         invoke(
             boot_info.hypervisor_backend,

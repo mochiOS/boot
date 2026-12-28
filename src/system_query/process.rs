@@ -21,7 +21,13 @@ pub(super) fn run(channel: Channel) -> bool {
         return false;
     }
 
-    report(b"IPM initial thread committed\n")
+    if !report(b"IPM initial thread committed\n") {
+        return false;
+    }
+    #[cfg(feature = "system-process-control")]
+    return stop_child(channel, &thread);
+    #[cfg(not(feature = "system-process-control"))]
+    true
 }
 
 #[cfg(feature = "system-process-test")]
@@ -51,4 +57,41 @@ fn check_limits(channel: Channel, process: &Body, thread: &Body) -> bool {
         && submit(channel, 9, INITIAL_THREAD, THREAD, thread)
         && expect(channel, 10, INITIAL_THREAD, THREAD, thread, DENIED)
         && report(b"IPM process limits verified\n")
+}
+
+#[cfg(feature = "system-process-control")]
+fn stop_child(channel: Channel, _thread: &Body) -> bool {
+    const CONTROL: u8 = 19;
+    const SUSPEND: &[u8] = b"::ea::core::execution_suspend";
+    const TERMINATE: &[u8] = b"::ea::core::process_terminate";
+    let child = Body::new(&[0x81]).reference(13, 1);
+
+    #[cfg(not(feature = "system-process-test"))]
+    if !submit(channel, 3, CONTROL, SUSPEND, &child)
+        || !submit(channel, 4, CONTROL, TERMINATE, &child)
+    {
+        return false;
+    }
+
+    #[cfg(feature = "system-process-test")]
+    {
+        use super::expect;
+        const DENIED: [u8; 3] = [0, 2, 1];
+        let parent = Body::new(&[0x81]).reference(1, 1);
+        let stale = Body::new(&[0x81]).reference(13, 2);
+
+        // 自分自身や別世代を対象にできず、生成権限も停止には使えない。
+        let bound = expect(channel, 11, CONTROL, SUSPEND, &parent, DENIED)
+            && expect(channel, 12, CONTROL, TERMINATE, &stale, DENIED)
+            && expect(channel, 13, CREATE, SUSPEND, &child, DENIED);
+        let stopped = bound && submit(channel, 14, CONTROL, SUSPEND, &child)
+            && expect(channel, 15, CONTROL, SUSPEND, &child, DENIED)
+            && expect(channel, 16, INITIAL_THREAD, THREAD, _thread, DENIED);
+        let ended = stopped && submit(channel, 17, CONTROL, TERMINATE, &child)
+            && expect(channel, 18, CONTROL, TERMINATE, &child, DENIED)
+            && expect(channel, 19, INITIAL_THREAD, THREAD, _thread, DENIED);
+        return ended && report(b"IPM process control committed\n");
+    }
+    #[cfg(not(feature = "system-process-test"))]
+    report(b"IPM process control committed\n")
 }
