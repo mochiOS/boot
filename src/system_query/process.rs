@@ -111,12 +111,18 @@ fn stop_child(channel: Channel, _thread: &Body) -> bool {
         let bound = expect(channel, 11, CONTROL, SUSPEND, &parent, DENIED)
             && expect(channel, 12, CONTROL, TERMINATE, &stale, DENIED)
             && expect(channel, 13, CREATE, SUSPEND, &child, DENIED);
-        let stopped = bound && submit(channel, 14, CONTROL, SUSPEND, &child)
-            && expect(channel, 15, CONTROL, SUSPEND, &child, DENIED)
-            && expect(channel, 16, INITIAL_THREAD, THREAD, _thread, DENIED);
-        let ended = stopped && submit(channel, 17, CONTROL, TERMINATE, &child)
-            && expect(channel, 18, CONTROL, TERMINATE, &child, DENIED)
-            && expect(channel, 19, INITIAL_THREAD, THREAD, _thread, DENIED);
+        let thread = Body::new(&[0x81]).reference(21, channel.epoch());
+        let other = Body::new(&[0x81]).reference(21, if channel.epoch() == 1 { 2 } else { 1 });
+
+        // スレッド指定で許可するのは、同じ起動世代の一時停止だけ。
+        let scoped = bound && expect(channel, 14, CONTROL, SUSPEND, &other, DENIED)
+            && expect(channel, 15, CONTROL, TERMINATE, &thread, DENIED);
+        let stopped = scoped && submit(channel, 16, CONTROL, SUSPEND, &thread)
+            && expect(channel, 17, CONTROL, SUSPEND, &child, DENIED)
+            && expect(channel, 18, INITIAL_THREAD, THREAD, _thread, DENIED);
+        let ended = stopped && submit(channel, 19, CONTROL, TERMINATE, &child)
+            && expect(channel, 20, CONTROL, TERMINATE, &child, DENIED)
+            && expect(channel, 21, INITIAL_THREAD, THREAD, _thread, DENIED);
         return ended && report(b"IPM process control committed\n");
     }
     #[cfg(not(feature = "system-process-test"))]
