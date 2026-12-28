@@ -92,12 +92,17 @@ fn terminate_unread(channel: Channel) -> bool {
     for _ in 0..64 {
         unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
     }
+    #[cfg(feature = "system-process-ipc-disconnect")]
+    if !super::domain_ipc::closed(channel.backend, channel.session, 1) {
+        return false;
+    }
     let child = Body::new(&[0x81]).reference(13, 1);
     #[cfg(feature = "system-process-ipc-exit")]
     let ended = super::expect(channel, 3, CONTROL, TERMINATE, &child, [0, 2, 1]);
     #[cfg(not(feature = "system-process-ipc-exit"))]
     let ended = submit(channel, 3, CONTROL, TERMINATE, &child);
-    ended && super::domain_ipc::closed(channel.backend, channel.session)
+    let serial = if cfg!(feature = "system-process-ipc-disconnect") { 2 } else { 1 };
+    ended && super::domain_ipc::closed(channel.backend, channel.session, serial)
         && report(b"IPM process control committed\n")
 }
 

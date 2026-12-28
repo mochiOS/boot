@@ -116,7 +116,22 @@ pub fn send(backend: u32) -> bool {
     }
     let serial = if cfg!(feature = "domain-ipc-test") { 5 } else { 2 };
     let data = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
-    app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data), false) == Some(true)
+    if app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data), false) != Some(true) {
+        return false;
+    }
+    #[cfg(feature = "domain-ipc-disconnect")]
+    {
+        // 旧世代での切断を拒否した後、未配信のまま現世代を閉じる。
+        let stale = Body::new(&[0x81]).reference(21, epoch ^ 1);
+        let current = Body::new(&[0x81]).reference(21, epoch);
+        let operation = b"::ea::core::ipc_disconnect";
+        if app.submit(serial + 1, &app.request(serial + 1, operation, stale), false) != Some(false)
+            || app.submit(serial + 2, &app.request(serial + 2, operation, current), false) != Some(true)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(feature = "domain-ipc-test")]
@@ -132,11 +147,11 @@ fn check_send_limits(app: &Endpoint) -> bool {
 }
 
 #[cfg(feature = "system-process-ipc-cancel")]
-pub fn closed(backend: u32, session: [u8; 16]) -> bool {
+pub fn closed(backend: u32, session: [u8; 16], serial: u8) -> bool {
     let parent = Endpoint { backend, session, port: 11, principal: 1, authority: 24 };
     let channel = Body::new(&[0x81]).reference(21, parent.epoch());
-    let request = parent.request(1, b"::ea::core::ipc_receive", channel);
-    parent.submit(1, &request, true) == Some(false)
+    let request = parent.request(serial, b"::ea::core::ipc_receive", channel);
+    parent.submit(serial, &request, true) == Some(false)
 }
 
 #[cfg(all(feature = "system-process-ipc", not(feature = "system-process-ipc-cancel")))]
