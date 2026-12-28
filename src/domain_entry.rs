@@ -38,8 +38,14 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
     if !domain_ipc::send(boot_info.hypervisor_backend) {
         invalid_boot_info(boot_info.hypervisor_backend);
     }
+    // 未配信のまま、署名済みの自分の入口に対する書き込みを試す。
+    #[cfg(feature = "domain-ipc-fault")]
+    unsafe {
+        core::arch::asm!("mov byte ptr [{entry}], 0", entry = in(reg) domain_entry as *const (), options(nostack));
+        invalid_boot_info(boot_info.hypervisor_backend);
+    }
     // 停止試験では自発的に終了せず、次の実行権を返し続ける。
-    #[cfg(all(feature = "domain-resident", not(feature = "domain-ipc-exit")))]
+    #[cfg(all(feature = "domain-resident", not(any(feature = "domain-ipc-exit", feature = "domain-ipc-fault"))))]
     loop {
         unsafe { invoke(boot_info.hypervisor_backend, HypercallNumber::Yield, 0, 0, 0) };
     }
