@@ -55,14 +55,18 @@ fn main() {
         } else {
             "domain.ld"
         };
-        if std::env::var_os("CARGO_FEATURE_SYSTEM_WINDOW").is_some() {
+        if std::env::var_os("CARGO_FEATURE_SYSTEM_WINDOW").is_some()
+            || std::env::var_os("CARGO_FEATURE_SYSTEM_PROCESS_SHARE").is_some()
+        {
             println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_window=1");
         } else if std::env::var_os("CARGO_FEATURE_SYSTEM_QUERY").is_some()
             || std::env::var_os("CARGO_FEATURE_SYSTEM_PROCESS").is_some()
         {
             println!("cargo:rustc-link-arg-bin=mochios-system=--defsym=__system_query=1");
         }
-        if std::env::var_os("CARGO_FEATURE_DOMAIN_IPC").is_some() {
+        if std::env::var_os("CARGO_FEATURE_DOMAIN_SHARE").is_some() {
+            println!("cargo:rustc-link-arg-bin=domain-bootstrap=--defsym=__system_window=1");
+        } else if std::env::var_os("CARGO_FEATURE_DOMAIN_IPC").is_some() {
             println!("cargo:rustc-link-arg-bin=domain-bootstrap=--defsym=__system_query=1");
         }
         for (feature, binaries) in [
