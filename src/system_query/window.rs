@@ -73,10 +73,12 @@ pub(super) fn run(channel: Channel) -> bool {
     // 一覧の先頭の割り当てだけを作り、解除の確定を待って領域全体を渡す。
     let map = Body::new(&[0x86]).reference(3, 1).reference(2, 1)
         .number(0x32000).number(0).number(4096).number(1);
-    let unmap = Body::new(&[0x81]).reference(21, channel.epoch());
+    let mapping = Body::new(&[]).reference(21, channel.epoch());
+    let unmap = Body::new(&[0x81]).append(&mapping);
     let transfer = Body::new(&[0x82]).reference(2, 1).reference(4, 1);
 
-    submit(channel, 1, AUTHORITY, b"::ea::core::memory_map", &map)
+    // IPM が確認した割り当ての番号と世代が一致した場合だけ、同じ参照で解除を申請する。
+    super::expect_value(channel, 1, AUTHORITY, b"::ea::core::memory_map", &map, [2, 1, 0], &mapping)
         && submit(channel, 2, STOP, b"::ea::core::memory_unmap", &unmap)
         && submit(channel, 3, AUTHORITY, b"::ea::core::memory_transfer", &transfer)
         && report(b"IPM memory transfer committed\n")
