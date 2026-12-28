@@ -280,23 +280,39 @@ mod window;
 #[cfg(feature = "system-process")]
 mod process;
 
-#[cfg(any(feature = "system-window", feature = "system-process"))]
+#[cfg(any(feature = "system-window", feature = "system-process-control"))]
 fn submit(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body) -> bool {
     expect(channel, serial, authority, operation, args, [2, 1, 0])
 }
 
-#[cfg(any(feature = "system-window", feature = "system-process"))]
+#[cfg(any(feature = "system-window", feature = "system-process-control", feature = "system-process-test"))]
 fn expect(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body, result: [u8; 3]) -> bool {
+    expect_value(channel, serial, authority, operation, args, result, &[0xf6])
+}
+
+#[cfg(any(feature = "system-window", feature = "system-process"))]
+fn expect_value(channel: Channel, serial: u8, authority: u8, operation: &[u8], args: &Body,
+                result: [u8; 3], value: &[u8]) -> bool {
     let epoch = channel.epoch();
     let request = Body::new(&[0x8a]).reference(PORT as u8, epoch)
         .append(&[serial, 0]).operation(operation)
         .append(&[1]).reference(1, 1)
         .reference(authority, epoch).append(&[0xf6]).reference(1, 1).append(args);
     let expected = Body::new(&[0x83, 0, 1, 0x86]).reference(PORT as u8, epoch)
-        .append(&[serial]).append(&result).append(&[0xf6]);
+        .append(&[serial]).append(&result).append(value);
     let ack = Body::new(&[0x82]).reference(PORT as u8, epoch).append(&[serial]);
 
     let sequence = serial * 2 - 1;
-    exchange(channel, 1, sequence, &request, &expected)
-        && exchange(channel, 7, sequence + 1, &ack, &[0x83, 0, 3, 0])
+    if !exchange(channel, 1, sequence, &request, &expected) {
+        return false;
+    }
+    #[cfg(feature = "system-process-test")]
+    if value != [0xf6] {
+        let replay = Body::new(&[0x83, 0, 1, 0x86]).reference(PORT as u8, epoch)
+            .append(&[serial]).append(&result).append(&[0xf6]);
+        if !exchange(channel, 1, sequence, &request, &replay) {
+            return false;
+        }
+    }
+    exchange(channel, 7, sequence + 1, &ack, &[0x83, 0, 3, 0])
 }

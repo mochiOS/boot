@@ -1,4 +1,6 @@
-use super::{report, submit, Body, Channel};
+use super::{report, Body, Channel};
+#[cfg(feature = "system-process-control")]
+use super::submit;
 
 const PROCESS: &[u8] = b"::ea::core::process_create";
 const THREAD: &[u8] = b"::ea::core::thread_create";
@@ -19,20 +21,31 @@ fn initial_entry() -> u64 {
     }
 }
 
+const CHILD: u8 = 13;
+const THREAD_ID: u8 = 30;
+
+fn create(channel: Channel, serial: u8, args: &Body) -> bool {
+    let child = Body::new(&[]).reference(CHILD, channel.epoch());
+    super::expect_value(channel, serial, CREATE, PROCESS, args, [2, 1, 0], &child)
+}
+
+fn start(channel: Channel, serial: u8, args: &Body) -> bool {
+    let thread = Body::new(&[]).reference(THREAD_ID, channel.epoch());
+    super::expect_value(channel, serial, INITIAL_THREAD, THREAD, args, [2, 1, 0], &thread)
+}
+
 pub(super) fn run(channel: Channel) -> bool {
     // 親、署名済みの VM 構成、初期コード。アプリの保存領域には触れない。
-    let process = Body::new(&[0x83]).reference(1, 1).reference(3, 1).reference(15, 1);
+    let process = Body::new(&[0x83]).reference(1, 1).operation(b"bootstrap").reference(15, channel.epoch());
     let entry = initial_entry();
-    let thread = Body::new(&[0x83]).reference(13, 1).number(entry).reference(18, 1);
+    let thread = Body::new(&[0x83]).reference(CHILD, channel.epoch()).number(entry).reference(18, channel.epoch());
 
     #[cfg(feature = "system-process-test")]
     if !check_limits(channel, &process, &thread) {
         return false;
     }
     #[cfg(not(feature = "system-process-test"))]
-    if !submit(channel, 1, CREATE, PROCESS, &process)
-        || !submit(channel, 2, INITIAL_THREAD, THREAD, &thread)
-    {
+    if !create(channel, 1, &process) || !start(channel, 2, &thread) {
         return false;
     }
 
@@ -71,16 +84,18 @@ fn check_limits(channel: Channel, process: &Body, thread: &Body) -> bool {
     use super::expect;
     const DENIED: [u8; 3] = [0, 2, 1];
 
-    let other = Body::new(&[0x83]).reference(1, 1).reference(6, 1).reference(15, 1);
-    let stale = Body::new(&[0x83]).reference(1, 1).reference(3, 1).reference(15, 2);
-    let entry = Body::new(&[0x83]).reference(13, 1).number(0x10010).reference(18, 1);
-    let stack = Body::new(&[0x83]).reference(13, 1).number(initial_entry()).reference(18, 2);
+    let epoch = channel.epoch();
+    let previous = if epoch == 1 { 2 } else { 1 };
+    let other = Body::new(&[0x83]).reference(1, 1).operation(b"bootstrap2").reference(15, epoch);
+    let stale = Body::new(&[0x83]).reference(1, 1).operation(b"bootstrap").reference(15, previous);
+    let entry = Body::new(&[0x83]).reference(CHILD, epoch).number(0x10010).reference(18, epoch);
+    let stack = Body::new(&[0x83]).reference(CHILD, epoch).number(initial_entry()).reference(18, previous);
 
     // 生成前の実行と、別の構成・コードに対する生成を許可しない。
     if !expect(channel, 1, INITIAL_THREAD, THREAD, thread, DENIED)
         || !expect(channel, 2, CREATE, PROCESS, &other, DENIED)
         || !expect(channel, 3, CREATE, PROCESS, &stale, DENIED)
-        || !submit(channel, 4, CREATE, PROCESS, process)
+        || !create(channel, 4, process)
     {
         return false;
     }
@@ -90,7 +105,7 @@ fn check_limits(channel: Channel, process: &Body, thread: &Body) -> bool {
         && expect(channel, 6, CREATE, THREAD, thread, DENIED)
         && expect(channel, 7, INITIAL_THREAD, THREAD, &entry, DENIED)
         && expect(channel, 8, INITIAL_THREAD, THREAD, &stack, DENIED)
-        && submit(channel, 9, INITIAL_THREAD, THREAD, thread)
+        && start(channel, 9, thread)
         && expect(channel, 10, INITIAL_THREAD, THREAD, thread, DENIED)
         && report(b"IPM process limits verified\n")
 }
@@ -108,7 +123,7 @@ fn terminate_unread(channel: Channel) -> bool {
     if !super::domain_ipc::closed(channel.backend, channel.session, 1) {
         return false;
     }
-    let child = Body::new(&[0x81]).reference(13, 1);
+    let child = Body::new(&[0x81]).reference(CHILD, channel.epoch());
     #[cfg(feature = "system-process-ipc-exit")]
     let ended = super::expect(channel, 3, CONTROL, TERMINATE, &child, [0, 2, 1]);
     #[cfg(not(feature = "system-process-ipc-exit"))]
@@ -121,7 +136,7 @@ fn terminate_unread(channel: Channel) -> bool {
 #[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-cancel")))]
 fn stop_child(channel: Channel, _thread: &Body) -> bool {
     const SUSPEND: &[u8] = b"::ea::core::execution_suspend";
-    let child = Body::new(&[0x81]).reference(13, 1);
+    let child = Body::new(&[0x81]).reference(CHILD, channel.epoch());
 
     #[cfg(not(feature = "system-process-test"))]
     if !submit(channel, 3, CONTROL, SUSPEND, &child)
@@ -135,24 +150,27 @@ fn stop_child(channel: Channel, _thread: &Body) -> bool {
         use super::expect;
         const DENIED: [u8; 3] = [0, 2, 1];
         let parent = Body::new(&[0x81]).reference(1, 1);
-        let stale = Body::new(&[0x81]).reference(13, 2);
+        let stale = Body::new(&[0x81]).reference(CHILD, if channel.epoch() == 1 { 2 } else { 1 });
 
         // 自分自身や別世代を対象にできず、生成権限も停止には使えない。
         let bound = expect(channel, 11, CONTROL, SUSPEND, &parent, DENIED)
             && expect(channel, 12, CONTROL, TERMINATE, &stale, DENIED)
             && expect(channel, 13, CREATE, SUSPEND, &child, DENIED);
-        let thread = Body::new(&[0x81]).reference(21, channel.epoch());
-        let other = Body::new(&[0x81]).reference(21, if channel.epoch() == 1 { 2 } else { 1 });
+        let thread = Body::new(&[0x81]).reference(THREAD_ID, channel.epoch());
+        let other = Body::new(&[0x81]).reference(THREAD_ID, if channel.epoch() == 1 { 2 } else { 1 });
 
         // スレッド指定で許可するのは、同じ起動世代の一時停止だけ。
         let scoped = bound && expect(channel, 14, CONTROL, SUSPEND, &other, DENIED)
             && expect(channel, 15, CONTROL, TERMINATE, &thread, DENIED);
-        let stopped = scoped && submit(channel, 16, CONTROL, SUSPEND, &thread)
-            && expect(channel, 17, CONTROL, SUSPEND, &child, DENIED)
-            && expect(channel, 18, INITIAL_THREAD, THREAD, _thread, DENIED);
-        let ended = stopped && submit(channel, 19, CONTROL, TERMINATE, &child)
-            && expect(channel, 20, CONTROL, TERMINATE, &child, DENIED)
-            && expect(channel, 21, INITIAL_THREAD, THREAD, _thread, DENIED);
+        // 通信路とスレッドの世代が一致しても対象型を取り違えない。
+        let connection = Body::new(&[0x81]).reference(21, channel.epoch());
+        let stopped = scoped && expect(channel, 16, CONTROL, SUSPEND, &connection, DENIED)
+            && submit(channel, 17, CONTROL, SUSPEND, &thread)
+            && expect(channel, 18, CONTROL, SUSPEND, &child, DENIED)
+            && expect(channel, 19, INITIAL_THREAD, THREAD, _thread, DENIED);
+        let ended = stopped && submit(channel, 20, CONTROL, TERMINATE, &child)
+            && expect(channel, 21, CONTROL, TERMINATE, &child, DENIED)
+            && expect(channel, 22, INITIAL_THREAD, THREAD, _thread, DENIED);
         #[cfg(feature = "system-process-share")]
         if !super::domain_ipc::restored() {
             return false;
