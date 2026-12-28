@@ -59,6 +59,10 @@ impl Endpoint {
     }
 
     fn submit(&self, serial: u8, request: &Body, delivery: bool) -> Option<bool> {
+        self.submit_result(serial, request, delivery, &[0xf6])
+    }
+
+    fn submit_result(&self, serial: u8, request: &Body, delivery: bool, value: &[u8]) -> Option<bool> {
         let seq = serial * 2 - 1;
         let mut wire = [0; 128];
         wire[..HEADER].copy_from_slice(&header(1, request.len() as u8, seq));
@@ -73,13 +77,13 @@ impl Endpoint {
             len = self.exchange(&wire[..size], &mut response)?;
         }
         let result = Body::new(&[0x83, 0, 1, 0x86]).reference(self.port, self.epoch()).append(&[serial]);
-        if len != HEADER + result.len() + 4 || response[..HEADER] != header(5, (len - HEADER) as u8, seq)
+        if len < HEADER + result.len() + 4 || response[..HEADER] != header(5, (len - HEADER) as u8, seq)
             || !response[HEADER..len].starts_with(&result)
         {
             return None;
         }
-        let accepted = match &response[len - 4..len] {
-            [2, 1, 0, 0xf6] if received == delivery => true,
+        let accepted = match &response[HEADER + result.len()..len] {
+            [2, 1, 0, returned @ ..] if received == delivery && returned == value => true,
             [0, 2, 1, 0xf6] if !received => false,
             _ => return None,
         };
@@ -201,8 +205,11 @@ pub fn send(backend: u32) -> bool {
     let app = Endpoint { backend, session, port: 12, principal: 13, authority: 23 };
     let epoch = app.epoch();
     let pair = Body::new(&[0x82]).reference(3, epoch).reference(1, epoch);
+    // 起動時に指定された通信路と世代が一致した場合だけ送信を始める。
+    let channel = Body::new(&[]).reference(21, epoch);
+    let connect = app.request(1, b"::ea::core::ipc_connect", pair);
     if session[..8] != 3u64.to_le_bytes()
-        || app.submit(1, &app.request(1, b"::ea::core::ipc_connect", pair), false) != Some(true)
+        || app.submit_result(1, &connect, false, &channel) != Some(true)
     {
         return false;
     }
