@@ -91,6 +91,13 @@ impl Endpoint {
     }
 
     fn issue(&self, serial: u8, request: &Body, delivery: bool, value: &[u8]) -> Option<bool> {
+        self.issue_with_delivery(serial, request, delivery, value, || true)
+    }
+
+    fn issue_with_delivery(
+        &self, serial: u8, request: &Body, delivery: bool, value: &[u8],
+        on_delivery: impl FnOnce() -> bool,
+    ) -> Option<bool> {
         let seq = serial * 2 - 1;
         let mut wire = [0; 128];
         wire[..HEADER].copy_from_slice(&header(1, request.len() as u8, seq));
@@ -101,6 +108,9 @@ impl Endpoint {
         let mut len = self.exchange(&wire[..size], &mut response)?;
         let received = delivery && &response[..len] == MESSAGE;
         if received {
+            if !on_delivery() {
+                return None;
+            }
             // 同じ要求番号で受領票を回収する。本文を再送させない。
             len = self.exchange(&wire[..size], &mut response)?;
         }
@@ -338,11 +348,18 @@ pub fn receive(backend: u32, session: [u8; 16], after_delivery: impl FnOnce() ->
         }
     }
     let first = if cfg!(feature = "system-process-test") { 2 } else { 1 };
+    #[cfg(feature = "system-process-ipc-delayed")]
+    let mut stop = Some(after_delivery);
     for serial in first..=23 {
         let channel = Body::new(&[0x81]).reference(21, parent.epoch());
         let request = parent.request(serial, b"::ea::core::ipc_receive", channel);
         // 試験時だけ成功した受信の ACK を子の終了後まで保留する。
-        #[cfg(feature = "system-process-test")]
+        #[cfg(feature = "system-process-ipc-delayed")]
+        let result = parent.issue_with_delivery(serial, &request, true, &[0xf6], || {
+            // 本文の受信直後、IPM に受領票を回収させる前に子を終了する。
+            stop.take().is_some_and(|terminate| terminate())
+        });
+        #[cfg(all(feature = "system-process-test", not(feature = "system-process-ipc-delayed")))]
         let result = parent.issue(serial, &request, true, &[0xf6]);
         #[cfg(not(feature = "system-process-test"))]
         let result = parent.submit(serial, &request, true);
@@ -355,6 +372,7 @@ pub fn receive(backend: u32, session: [u8; 16], after_delivery: impl FnOnce() ->
             None => return false,
         }
 
+        #[cfg(not(feature = "system-process-ipc-delayed"))]
         if !after_delivery() {
             return false;
         }
