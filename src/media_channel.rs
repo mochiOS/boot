@@ -1,6 +1,7 @@
 //! Platform side of the boot media connection. Resolve relative sectors here
 //! so no client-selected offset can cross a validated partition boundary.
 use super::*;
+use mnu_abi::boot_media::{self as wire, SECTOR_BYTES};
 use mochios_boot_selection::gpt_identity::{PartitionRange, SectorReader, boot_partitions};
 
 use mnu_abi::boot::{
@@ -9,7 +10,7 @@ use mnu_abi::boot::{
 };
 use mochios_boot_selection::{
     Slot,
-    gpt_identity::{UpdateLayout, find_update_layout},
+    gpt_identity::{UpdateLayout, UpdateTarget, find_update_layout},
 };
 
 #[derive(Clone, Copy)]
@@ -29,7 +30,7 @@ impl SectorReader for Reader {
 }
 
 fn access(id: u32, lba: u64, bytes: &mut [u8], write: bool) -> Result<(), i32> {
-    if bytes.is_empty() || bytes.len() % 512 != 0 {
+    if bytes.is_empty() || bytes.len() % SECTOR_BYTES != 0 {
         return Err(EINVAL);
     }
     let mut guard = CLIENT.lock();
@@ -89,15 +90,9 @@ fn layout() -> Result<Layout, i32> {
 }
 
 fn control(bytes: &mut [u8]) -> Result<(), i32> {
-    if bytes.len() != 40 || bytes[2..4] != [0; 2] {
-        return Err(EINVAL);
-    }
-    let op = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let id = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| EINVAL)?);
-    let mut args = [0; 4];
-    for (arg, field) in args.iter_mut().zip(bytes[8..].chunks_exact(8)) {
-        *arg = u64::from_le_bytes(field.try_into().map_err(|_| EINVAL)?);
-    }
+    let request = mnu_abi::DeviceControlRequest::decode(bytes).ok_or(EINVAL)?;
+    let op = request.operation;
+    let id = request.device_id;
     if op == mnu_abi::STORAGE_CONTROL_OPEN_REGION
         && CLIENT
             .lock()
@@ -107,32 +102,35 @@ fn control(bytes: &mut [u8]) -> Result<(), i32> {
     {
         return Err(EROFS);
     }
-    let reply = storage_control(op, id, args).map_err(|_| EIO)?;
-    bytes[..4].copy_from_slice(&reply.status.to_le_bytes());
-    bytes[4..8].copy_from_slice(&reply.device_id.to_le_bytes());
-    for (field, value) in bytes[8..].chunks_exact_mut(8).zip(reply.values) {
-        field.copy_from_slice(&value.to_le_bytes());
-    }
+    let reply = storage_control(op, id, request.arguments).map_err(|_| EIO)?;
+    let response = mnu_abi::DeviceControlResponse {
+        status: reply.status,
+        device_id: reply.device_id,
+        values: reply.values,
+    };
+    bytes.copy_from_slice(&response.encode());
     Ok(())
 }
 
 pub fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
     let (word, bytes) = frame.split_at_mut_checked(8).ok_or(EINVAL)?;
     let lba = u64::from_le_bytes(word[..].try_into().map_err(|_| EINVAL)?);
-    let id = (op >> 32) as u32;
+    let (command, id) = wire::split(op);
     let empty = lba == 0 && bytes.is_empty();
     let value = match op {
-        1 if empty => {
-            u64::from(u32::try_from(layout()?.system.sectors()).map_err(|_| EINVAL)?) | (1 << 32)
-        }
-        6 if empty => layout()?.data.sectors(),
-        7 if empty => layout()?.system.first_lba,
-        8 if empty => layout()?.data.first_lba,
-        2..=4 => {
+        wire::IDENTIFY if empty => wire::volumes(layout()?.system.sectors(), true).ok_or(EINVAL)?,
+        wire::DATA_SECTORS if empty => layout()?.data.sectors(),
+        wire::SYSTEM_ORIGIN if empty => layout()?.system.first_lba,
+        wire::DATA_ORIGIN if empty => layout()?.data.first_lba,
+        wire::SYSTEM_READ | wire::DATA_READ | wire::DATA_WRITE => {
             let Layout { system, data, .. } = layout()?;
-            let region = if op == 2 { system } else { data };
+            let region = if op == wire::SYSTEM_READ {
+                system
+            } else {
+                data
+            };
             if lba
-                .checked_add((bytes.len() / 512) as u64)
+                .checked_add((bytes.len() / SECTOR_BYTES) as u64)
                 .is_none_or(|end| end > region.sectors())
             {
                 return Err(EINVAL);
@@ -141,11 +139,11 @@ pub fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
                 0,
                 region.first_lba.checked_add(lba).ok_or(EINVAL)?,
                 bytes,
-                op == 4,
+                op == wire::DATA_WRITE,
             )?;
             0
         }
-        20 if lba == 0 && bytes.len() == UpdateLayout::DESCRIPTION_BYTES => {
+        wire::DESCRIBE if lba == 0 && bytes.len() == UpdateLayout::DESCRIPTION_BYTES => {
             let (_, table, guid, capacity) = layout()?.update.ok_or(EROFS)?;
             if find_update_layout(&mut Reader, capacity, guid).map_err(|_| EIO)? != Some(table) {
                 return Err(EROFS);
@@ -153,9 +151,13 @@ pub fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
             bytes.copy_from_slice(&table.describe(guid, capacity));
             0
         }
-        17..=19 | 21 | 22 => {
+        wire::REGION_READ
+        | wire::REGION_WRITE
+        | wire::REGION_FLUSH
+        | wire::STATE_READ
+        | wire::STATE_WRITE => {
             let (running, table, guid, capacity) = layout()?.update.ok_or(EROFS)?;
-            if op == 19 {
+            if op == wire::REGION_FLUSH {
                 if !empty {
                     return Err(EINVAL);
                 }
@@ -166,46 +168,38 @@ pub fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
                 word.fill(0);
                 return Ok(());
             }
-            let write = matches!(op, 18 | 22);
-            let state = matches!(op, 21 | 22);
-            let sector = if state {
-                if lba > 1 || bytes.len() != 512 {
+            let write = matches!(op, wire::REGION_WRITE | wire::STATE_WRITE);
+            let target = if matches!(op, wire::STATE_READ | wire::STATE_WRITE) {
+                if lba > 1 || bytes.len() != SECTOR_BYTES {
                     return Err(EINVAL);
                 }
-                table.state.first_lba.checked_add(lba * 8).ok_or(EINVAL)?
+                UpdateTarget::StateCopy(lba)
             } else {
-                if (table.state.first_lba..=table.state.last_lba).contains(&lba) {
-                    return Err(EROFS);
-                }
-                lba
+                UpdateTarget::Image(lba)
             };
-            if !table.allows_update(running, sector, (bytes.len() / 512) as u64, write) {
-                return Err(EROFS);
-            }
-            // Revalidate at each image boundary and before publishing either state copy.
-            if write
-                && (state
-                    || table
-                        .boot
-                        .iter()
-                        .chain(table.system.iter())
-                        .any(|p| p.first_lba == sector))
+            let plan = table
+                .resolve_update(running, target, (bytes.len() / SECTOR_BYTES) as u64, write)
+                .ok_or(EROFS)?;
+            if plan.revalidate
                 && find_update_layout(&mut Reader, capacity, guid).map_err(|_| EIO)? != Some(table)
             {
                 return Err(EROFS);
             }
-            access(0, sector, bytes, write)?;
+            access(0, plan.sector, bytes, write)?;
             0
         }
-        16 if lba == 0 => {
+        wire::CONTROL if lba == 0 => {
             control(bytes)?;
             0
         }
-        _ if id & 0x8000_0000 != 0 && matches!(op as u32, 17 | 18) => {
-            access(id, lba, bytes, op as u32 == 18)?;
+        _ if wire::is_region(id) && matches!(command, wire::REGION_READ | wire::REGION_WRITE) => {
+            access(id, lba, bytes, command == wire::REGION_WRITE)?;
             0
         }
-        _ if empty && (op == 5 || (id & 0x8000_0000 != 0 && op as u32 == 19)) => {
+        _ if empty
+            && (op == wire::DATA_FLUSH
+                || (wire::is_region(id) && command == wire::REGION_FLUSH)) =>
+        {
             let status = flush(id);
             if status != 0 {
                 return Err(status);

@@ -48,7 +48,55 @@ pub struct UpdateLayout {
     pub state: PartitionRange,
 }
 
+/// Sector offsets of the two independently published Boot State records.
+pub const STATE_COPY_SECTORS: [u64; 2] = [0, 8];
+
+fn contains_state_copies(state: PartitionRange) -> bool {
+    state.last_lba.checked_sub(state.first_lba)
+        .is_some_and(|last| STATE_COPY_SECTORS.iter().all(|offset| *offset <= last))
+}
+
+/// Image offsets are absolute LBAs. State copies use a separate index space.
+#[derive(Clone, Copy)]
+pub enum UpdateTarget {
+    Image(u64),
+    StateCopy(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateAccess {
+    pub sector: u64,
+    pub revalidate: bool,
+}
+
 impl UpdateLayout {
+    /// Both native and delegated media must recheck the selected GPT before
+    /// writing an image header or publishing either state copy.
+    pub fn resolve_update(
+        &self,
+        running: crate::Slot,
+        target: UpdateTarget,
+        sectors: u64,
+        write: bool,
+    ) -> Option<UpdateAccess> {
+        let (sector, boundary) = match target {
+            UpdateTarget::StateCopy(index) if sectors == 1 && contains_state_copies(self.state) => {
+                let offset = STATE_COPY_SECTORS.get(usize::try_from(index).ok()?)?;
+                (self.state.first_lba.checked_add(*offset)?, true)
+            }
+            UpdateTarget::StateCopy(_) => return None,
+            UpdateTarget::Image(lba) => {
+                if (self.state.first_lba..=self.state.last_lba).contains(&lba) {
+                    return None;
+                }
+                let first = self.boot.iter().chain(self.system.iter()).any(|p| p.first_lba == lba);
+                (lba, first)
+            }
+        };
+        self.allows_update(running, sector, sectors, write)
+            .then_some(UpdateAccess { sector, revalidate: write && boundary })
+    }
+
     /// Trusted boot selection is the sole producer. Each range carries its
     /// partition index, inclusive start and inclusive end in little-endian order.
     pub const DESCRIPTION_BYTES: usize = 16 + 8 + 7 * 20;
@@ -86,7 +134,7 @@ impl UpdateLayout {
             }
             parts[i] = part;
         }
-        if parts[6].sectors() <= 8 { return None; }
+        if !contains_state_copies(parts[6]) { return None; }
         Some(Self { esp: parts[0], boot: [parts[1],parts[3]], system: [parts[2],parts[4]], data: parts[5], state: parts[6] })
     }
 
@@ -102,7 +150,7 @@ impl UpdateLayout {
         };
         let within = |range: PartitionRange| lba >= range.first_lba && last <= range.last_lba;
         if within(self.state) {
-            return sectors == 1 && matches!(lba - self.state.first_lba, 0 | 8);
+            return sectors == 1 && STATE_COPY_SECTORS.contains(&(lba - self.state.first_lba));
         }
         within(self.boot[inactive]) || within(self.system[inactive])
     }
@@ -365,11 +413,8 @@ pub fn ram_boot_partitions<R: SectorReader>(
     }
     let guid = esp.ok_or(MatchError::InvalidGpt)?;
     let layout = find_update_layout(reader, disk_sectors, guid)?.ok_or(MatchError::InvalidGpt)?;
-    if layout.state.sectors() < 9 {
-        return Err(MatchError::InvalidGpt);
-    }
     let mut records = [[0; crate::RECORD_LEN]; 2];
-    for (record, offset) in records.iter_mut().zip([0, 8]) {
+    for (record, offset) in records.iter_mut().zip(STATE_COPY_SECTORS) {
         let mut sector = [0; SECTOR_BYTES];
         reader.read_sector(layout.state.first_lba + offset, &mut sector)
             .map_err(MatchError::Read)?;
@@ -456,6 +501,9 @@ pub fn find_update_layout<R: SectorReader>(
         return Err(MatchError::InvalidGpt);
     }
     let parts = parts.map(Option::unwrap);
+    if !contains_state_copies(parts[6]) {
+        return Err(MatchError::InvalidGpt);
+    }
     for left in 0..parts.len() {
         for right in left + 1..parts.len() {
             if parts[left].first_lba <= parts[right].last_lba
@@ -594,7 +642,7 @@ mod tests {
             (BOOT_TYPE_GUID, [3; 16], 90, 109, "mochiOS Boot B"),
             (SYSTEM_TYPE_GUID, [4; 16], 110, 139, "mochiOS System B"),
             (DATA_TYPE_GUID, [5; 16], 140, 199, "mochiOS Data"),
-            (STATE_TYPE_GUID, [6; 16], 200, 207, "mochiOS Boot State"),
+            (STATE_TYPE_GUID, [6; 16], 200, 215, "mochiOS Boot State"),
         ];
         for (index, (kind, unique, first, last, name)) in specs.into_iter().enumerate() {
             add_partition(&mut disk, index, kind, unique, first, last, name);
@@ -610,10 +658,6 @@ mod tests {
         let mut disk = layout_disk();
         let initial = BootRecord::initial();
         disk.0[200][..RECORD_LEN].copy_from_slice(&initial.encode());
-        assert!(ram_boot_partitions(&mut disk, 256).is_err());
-        // Extend the state partition to contain both copies.
-        disk.0[3][2 * 128 + 40..2 * 128 + 48].copy_from_slice(&215u64.to_le_bytes());
-        finish_crcs(&mut disk);
         let (system, data, slot) = ram_boot_partitions(&mut disk, 256).unwrap();
         assert_eq!((system.first_lba, data.first_lba, slot), (60, 140, Some(Slot::A)));
 
@@ -735,6 +779,26 @@ mod tests {
     }
 
     #[test]
+    fn short_state_partition_cannot_address_the_adjacent_inactive_image() {
+        let mut disk = layout_disk();
+        let mut layout = find_update_layout(&mut disk, 256, GUID).unwrap().unwrap();
+        // State occupies 200..=207. The next sector belongs to Boot B.
+        add_partition(&mut disk, 6, STATE_TYPE_GUID, [6; 16], 200, 207, "mochiOS Boot State");
+        add_partition(&mut disk, 3, BOOT_TYPE_GUID, [3; 16], 208, 215, "mochiOS Boot B");
+        finish_crcs(&mut disk);
+        assert_eq!(find_update_layout(&mut disk, 256, GUID), Err(MatchError::InvalidGpt));
+        assert!(ram_boot_partitions(&mut disk, 256).is_err());
+
+        layout.state.last_lba = 207;
+        layout.boot[1].first_lba = 208;
+        layout.boot[1].last_lba = 215;
+        assert_eq!(UpdateLayout::from_description(&layout.describe(GUID, 256), GUID), None);
+        for write in [false, true] {
+            assert_eq!(layout.resolve_update(crate::Slot::A, UpdateTarget::StateCopy(1), 1, write), None);
+        }
+    }
+
+    #[test]
     fn update_layout_rejects_missing_duplicate_mistyped_and_overlapping_parts() {
         let mut disk = layout_disk();
         disk.0[3][2 * 128..2 * 128 + 16].fill(0);
@@ -750,8 +814,8 @@ mod tests {
             7,
             BOOT_TYPE_GUID,
             [7; 16],
-            208,
-            211,
+            216,
+            219,
             "mochiOS Boot A",
         );
         finish_crcs(&mut disk);
@@ -803,6 +867,16 @@ mod update_access {
         overlap[48..56].copy_from_slice(&40u64.to_le_bytes());
         assert_eq!(UpdateLayout::from_description(&overlap, [1;16]), None);
         for (slot, old, new) in [(Slot::A,56,88),(Slot::B,88,56)] {
+            use UpdateTarget::{Image, StateCopy};
+            let resolve = |target, n, write| layout.resolve_update(slot, target, n, write);
+            assert_eq!(resolve(StateCopy(1), 1, true), Some(UpdateAccess { sector: 144, revalidate: true }));
+            assert_eq!(resolve(StateCopy(2), 1, true), None);
+            assert_eq!(resolve(StateCopy(0), 2, false), None);
+            assert_eq!(resolve(Image(144), 1, true), None);
+            assert_eq!(resolve(Image(old), 1, false), None);
+            assert!(resolve(Image(new), 1, true).unwrap().revalidate);
+            assert!(!resolve(Image(new + 1), 1, true).unwrap().revalidate);
+            assert!(!resolve(Image(new), 1, false).unwrap().revalidate);
             for offset in [0,16] {
                 assert!(layout.allows_update(slot,new+offset,16,true));
                 assert!(!layout.allows_update(slot,old+offset,1,true));

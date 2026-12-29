@@ -16,7 +16,7 @@ unsafe extern "C" {
     static __arm64_boot_disk_end: u8;
 }
 
-const SECTOR_BYTES: usize = 512;
+use mnu_abi::boot_media::{self as wire, SECTOR_BYTES};
 
 struct Disk {
     base: usize,
@@ -72,7 +72,12 @@ pub(super) unsafe fn install(base: usize, length: usize) -> bool {
     let (Some(system), Some(data)) = (range(system), range(data)) else {
         return false;
     };
-    DISK.call_once(|| Disk { base, system, data, slot });
+    DISK.call_once(|| Disk {
+        base,
+        system,
+        data,
+        slot,
+    });
     platform::install(&PLATFORM).is_ok() && mnu::cext::bind_platform(exchange).is_ok()
 }
 
@@ -94,13 +99,19 @@ fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
     let lba = u64::from_le_bytes(word[..].try_into().map_err(|_| -22)?);
     let empty = bytes.is_empty() && lba == 0;
     let result = match op {
-        1 if empty => (disk.system.len() / SECTOR_BYTES) as u64 | (1 << 32),
-        6 if empty => (disk.data.len() / SECTOR_BYTES) as u64,
-        7 if empty => (disk.system.start / SECTOR_BYTES) as u64,
-        8 if empty => (disk.data.start / SECTOR_BYTES) as u64,
-        5 if empty => 0,
-        2..=4 => {
-            let region = if op == 2 { &disk.system } else { &disk.data };
+        wire::IDENTIFY if empty => {
+            wire::volumes((disk.system.len() / SECTOR_BYTES) as u64, true).ok_or(-22)?
+        }
+        wire::DATA_SECTORS if empty => (disk.data.len() / SECTOR_BYTES) as u64,
+        wire::SYSTEM_ORIGIN if empty => (disk.system.start / SECTOR_BYTES) as u64,
+        wire::DATA_ORIGIN if empty => (disk.data.start / SECTOR_BYTES) as u64,
+        wire::DATA_FLUSH if empty => 0,
+        wire::SYSTEM_READ | wire::DATA_READ | wire::DATA_WRITE => {
+            let region = if op == wire::SYSTEM_READ {
+                &disk.system
+            } else {
+                &disk.data
+            };
             let range = checked_range(lba, bytes.len(), region.len()).ok_or(-22)?;
             let _guard = ACCESS.lock();
             // SAFETY: install retained this RAM, the range is bounded and ACCESS
@@ -111,7 +122,7 @@ fn exchange(op: u64, frame: &mut [u8]) -> Result<(), i32> {
                     bytes.len(),
                 )
             };
-            if op == 4 {
+            if op == wire::DATA_WRITE {
                 media.copy_from_slice(bytes);
             } else {
                 bytes.copy_from_slice(media);
