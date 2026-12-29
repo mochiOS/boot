@@ -34,12 +34,8 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
             0,
         )
     };
-    #[cfg(feature = "domain-ipc")]
-    if !domain_ipc::send(boot_info.hypervisor_backend) {
-        invalid_boot_info(boot_info.hypervisor_backend);
-    }
-    #[cfg(feature = "domain-share")]
-    if !domain_ipc::offer(boot_info.hypervisor_backend) {
+    #[cfg(any(feature = "domain-ipc", feature = "domain-share"))]
+    if !domain_ipc::start(boot_info.hypervisor_backend) {
         invalid_boot_info(boot_info.hypervisor_backend);
     }
     #[cfg(feature = "domain-share-test")]

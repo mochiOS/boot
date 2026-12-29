@@ -166,10 +166,25 @@ impl Endpoint {
     }
 }
 
-#[cfg(feature = "domain-share")]
-pub fn offer(backend: u32) -> bool {
+// 最初の応答で通信ページが上書きされる前に、起動世代を一度だけ取得する。
+#[cfg(any(feature = "domain-ipc", feature = "domain-share"))]
+pub fn start(backend: u32) -> bool {
     let session = unsafe { PAGE.cast::<[u8; 16]>().read_volatile() };
-    let app = Endpoint { backend, session, port: 12, principal: 13, authority: 27 };
+    #[cfg(feature = "domain-share")]
+    if !offer(backend, session) {
+        return false;
+    }
+    #[cfg(feature = "domain-ipc")]
+    if !send(backend, session) {
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "domain-share")]
+fn offer(backend: u32, session: [u8; 16]) -> bool {
+    let (port, region) = if cfg!(feature = "domain-ipc") { (32, 33) } else { (12, 22) };
+    let app = Endpoint { backend, session, port, principal: 13, authority: 27 };
     let epoch = app.epoch();
     if session[..8] != 3u64.to_le_bytes() || epoch == 0 {
         return false;
@@ -180,7 +195,7 @@ pub fn offer(backend: u32) -> bool {
 
     // 申請だけを行う。受理されても System に公開済みとはみなさない。
     let request = |serial, generation, recipient, rights| {
-        let args = Body::new(&[0x83]).reference(22, generation).reference(recipient, epoch).number(rights);
+        let args = Body::new(&[0x83]).reference(region, generation).reference(recipient, epoch).number(rights);
         app.submit(serial, &app.request(serial, b"::ea::core::memory_share", args), false)
     };
     #[cfg(feature = "domain-share-test")]
@@ -192,8 +207,8 @@ pub fn offer(backend: u32) -> bool {
     }
     #[cfg(feature = "domain-share-test")]
     {
-        let sender = Endpoint { backend, session, port: 12, principal: 13, authority: 23 };
-        let args = Body::new(&[0x83]).reference(22, epoch).reference(1, epoch).number(1);
+        let sender = Endpoint { authority: 23, ..app };
+        let args = Body::new(&[0x83]).reference(region, epoch).reference(1, epoch).number(1);
         if sender.submit(4, &sender.request(4, b"::ea::core::memory_share", args), false) != Some(false) {
             return false;
         }
@@ -231,11 +246,12 @@ pub fn restored() -> bool {
 
 #[cfg(feature = "system-process-share")]
 pub fn map_share(backend: u32, session: [u8; 16]) -> bool {
-    let system = Endpoint { backend, session, port: 11, principal: 1, authority: 29 };
+    let (port, region) = if cfg!(feature = "system-process-ipc") { (31, 33) } else { (11, 22) };
+    let system = Endpoint { backend, session, port, principal: 1, authority: 29 };
     let epoch = system.epoch();
     let request = |serial, authority, generation, length, rights| {
         let receiver = Endpoint { authority, ..system };
-        let args = Body::new(&[0x86]).reference(3, epoch).reference(22, generation)
+        let args = Body::new(&[0x86]).reference(3, epoch).reference(region, generation)
             .number(0x32000).number(0).number(length).number(rights);
         let mapping = Body::new(&[]).reference(30, epoch);
         receiver.submit_result(serial, &receiver.request(serial, b"::ea::core::memory_map", args), false, &mapping)
@@ -271,8 +287,7 @@ pub fn map_share(backend: u32, session: [u8; 16]) -> bool {
 }
 
 #[cfg(feature = "domain-ipc")]
-pub fn send(backend: u32) -> bool {
-    let session = unsafe { PAGE.cast::<[u8; 16]>().read_volatile() };
+fn send(backend: u32, session: [u8; 16]) -> bool {
     let app = Endpoint { backend, session, port: 12, principal: 13, authority: 23 };
     let epoch = app.epoch();
     let pair = Body::new(&[0x82]).reference(3, epoch).reference(1, epoch);
@@ -295,9 +310,22 @@ pub fn send(backend: u32) -> bool {
     if !check_send_limits(&app) {
         return false;
     }
-    let serial = if cfg!(feature = "domain-ipc-test") { 5 } else { 2 };
-    let data = Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
-    if app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data), false) != Some(true) {
+    let data = || Body::new(&[0x84]).reference(21, epoch).reference(22, epoch).append(&[0, 8]);
+    #[cfg(all(feature = "domain-ipc-test", feature = "domain-share-test"))]
+    {
+        // 共有申請が成功しても、その権限では正しい長さのメッセージを送れない。
+        let transfer = Endpoint { authority: 27, ..app };
+        let request = transfer.request(5, b"::ea::core::ipc_send", data());
+        if transfer.submit(5, &request, false) != Some(false) {
+            return false;
+        }
+    }
+    let serial = match (cfg!(feature = "domain-ipc-test"), cfg!(feature = "domain-share-test")) {
+        (true, true) => 6,
+        (true, false) => 5,
+        _ => 2,
+    };
+    if app.submit(serial, &app.request(serial, b"::ea::core::ipc_send", data()), false) != Some(true) {
         return false;
     }
     #[cfg(feature = "domain-ipc-disconnect")]
