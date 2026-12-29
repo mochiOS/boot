@@ -141,8 +141,13 @@ fn stop_child(channel: Channel, _thread: &Body) -> bool {
     use mnu_abi::hypervisor::HypercallNumber;
 
     // 終了通知後は親からの終了要求が拒否され、未確定の受領票だけが残る。
-    for _ in 0..128 {
+    let turns = if cfg!(feature = "system-process-share") { 512 } else { 128 };
+    for _ in 0..turns {
         unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
+    #[cfg(feature = "system-process-share")]
+    if !super::domain_ipc::restored() {
+        return false;
     }
     let child = Body::new(&[0x81]).reference(CHILD, channel.epoch());
     super::expect(channel, 11, CONTROL, TERMINATE, &child, [0, 2, 1])

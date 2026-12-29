@@ -224,18 +224,23 @@ fn offer(backend: u32, session: [u8; 16]) -> bool {
     true
 }
 
-// 全ページの両端を区別し、途中のページだけが入れ替わっても検出する。
+// 共有元と復元先を区別し、各ページの途中も含めて照合する。
+#[cfg(any(feature = "domain-share-test", all(feature = "system-process-share", feature = "system-process-test")))]
+fn window_byte(tag: u8, offset: usize) -> u8 {
+    tag ^ offset as u8 ^ (offset >> 8) as u8
+}
+
 #[cfg(any(feature = "domain-share-test", all(feature = "system-process-share", feature = "system-process-test")))]
 fn mark_window(tag: u8) {
-    for (index, offset) in [0, 4095, 4096, 8191, 8192, 12287].into_iter().enumerate() {
-        unsafe { ((0x32000 + offset) as *mut u8).write_volatile(tag + index as u8) };
+    for offset in 0..3 * 4096 {
+        unsafe { ((0x32000 + offset) as *mut u8).write_volatile(window_byte(tag, offset)) };
     }
 }
 
 #[cfg(all(feature = "system-process-share", feature = "system-process-test"))]
 fn matches_window(tag: u8) -> bool {
-    [0, 4095, 4096, 8191, 8192, 12287].into_iter().enumerate().all(|(index, offset)| {
-        unsafe { ((0x32000 + offset) as *const u8).read_volatile() == tag + index as u8 }
+    (0..3 * 4096).all(|offset| {
+        unsafe { ((0x32000 + offset) as *const u8).read_volatile() == window_byte(tag, offset) }
     })
 }
 

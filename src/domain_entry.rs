@@ -53,14 +53,18 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
     }
     // 受領票を保留する試験では、System が本文を受け取る機会を設ける。
     #[cfg(feature = "domain-ipc-yield")]
-    for _ in 0..64 {
-        unsafe { invoke(boot_info.hypervisor_backend, HypercallNumber::Yield, 0, 0, 0) };
+    {
+        let turns = if cfg!(feature = "domain-share") { 256 } else { 64 };
+        for _ in 0..turns {
+            unsafe { invoke(boot_info.hypervisor_backend, HypercallNumber::Yield, 0, 0, 0) };
+        }
     }
 
-    // 署名済みの自分の入口に対する書き込みを試す。
+    // 共有時は凍結した送信元、それ以外は署名済みの入口への書き込み拒否を調べる。
     #[cfg(feature = "domain-ipc-fault")]
     unsafe {
-        core::arch::asm!("mov byte ptr [{entry}], 0", entry = in(reg) domain_entry as *const (), options(nostack));
+        let target = if cfg!(feature = "domain-share") { 0x32000 } else { domain_entry as *const () as usize };
+        core::arch::asm!("mov byte ptr [{target}], 0", target = in(reg) target, options(nostack));
         invalid_boot_info(boot_info.hypervisor_backend);
     }
     // 停止試験では自発的に終了せず、次の実行権を返し続ける。
