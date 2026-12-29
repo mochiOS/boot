@@ -55,7 +55,13 @@ pub unsafe extern "sysv64" fn domain_entry(boot_info_ptr: *const DomainBootInfo)
             )
         };
     }
-    // 未配信のまま、署名済みの自分の入口に対する書き込みを試す。
+    // 受領票を保留する試験では、System が本文を受け取る機会を設ける。
+    #[cfg(feature = "domain-ipc-yield")]
+    for _ in 0..64 {
+        unsafe { invoke(boot_info.hypervisor_backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
+
+    // 署名済みの自分の入口に対する書き込みを試す。
     #[cfg(feature = "domain-ipc-fault")]
     unsafe {
         core::arch::asm!("mov byte ptr [{entry}], 0", entry = in(reg) domain_entry as *const (), options(nostack));

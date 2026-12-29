@@ -1,5 +1,5 @@
 use super::{report, Body, Channel};
-#[cfg(feature = "system-process-control")]
+#[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-ended")))]
 use super::submit;
 
 const PROCESS: &[u8] = b"::ea::core::process_create";
@@ -135,7 +135,22 @@ fn terminate_unread(channel: Channel) -> bool {
         && report(b"IPM process control committed\n")
 }
 
-#[cfg(all(feature = "system-process-control", not(feature = "system-process-ipc-cancel")))]
+#[cfg(feature = "system-process-ipc-ended")]
+fn stop_child(channel: Channel, _thread: &Body) -> bool {
+    use crate::domain_hypercall::invoke;
+    use mnu_abi::hypervisor::HypercallNumber;
+
+    // 終了通知後は親からの終了要求が拒否され、未確定の受領票だけが残る。
+    for _ in 0..128 {
+        unsafe { invoke(channel.backend, HypercallNumber::Yield, 0, 0, 0) };
+    }
+    let child = Body::new(&[0x81]).reference(CHILD, channel.epoch());
+    super::expect(channel, 11, CONTROL, TERMINATE, &child, [0, 2, 1])
+        && report(b"IPM process control committed\n")
+}
+
+#[cfg(all(feature = "system-process-control",
+          not(any(feature = "system-process-ipc-cancel", feature = "system-process-ipc-ended"))))]
 fn stop_child(channel: Channel, _thread: &Body) -> bool {
     const SUSPEND: &[u8] = b"::ea::core::execution_suspend";
     let child = Body::new(&[0x81]).reference(CHILD, channel.epoch());
