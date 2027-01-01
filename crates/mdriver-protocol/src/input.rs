@@ -2,6 +2,9 @@
 
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
+mod pair;
+pub use pair::Pair;
+
 pub const READ_EVENTS: u16 = 32;
 const SLOTS: usize = 127;
 
@@ -91,6 +94,48 @@ mod tests {
                 reserved: AtomicU32::new(0),
             }),
         }
+    }
+
+    fn put(p: &Page, kind: u32, values: [u32; 4]) {
+        let index = p.head.load(Ordering::Relaxed) as usize;
+        let entry = &p.entries[index];
+        entry.kind.store(kind, Ordering::Relaxed);
+        for (field, value) in entry.values.iter().zip(values) {
+            field.store(value, Ordering::Relaxed);
+        }
+        entry.serial.store(index as u64 + 1, Ordering::Release);
+        p.head.store(index as u64 + 1, Ordering::Release);
+    }
+
+    #[test]
+    fn two_keyboards_hold_the_same_modifier_independently() {
+        let (a, b) = (page(), page());
+        let mut pair = Pair::default();
+        put(&a, 2, [42, 1, 0, 0]);
+        put(&b, 2, [42, 1, 0, 0]);
+        assert_eq!(pair.read([&a, &b]), Read::Event([2, 42 | 1 << 32, 0, 0]));
+        assert_eq!(pair.read([&a, &b]), Read::Empty);
+        put(&a, 2, [42, 0, 0, 0]);
+        assert_eq!(pair.read([&a, &b]), Read::Empty);
+        put(&b, 2, [42, 0, 0, 0]);
+        assert_eq!(pair.read([&a, &b]), Read::Event([2, 42, 0, 0]));
+    }
+
+    #[test]
+    fn losing_one_source_keeps_the_other_pointer_active() {
+        let (a, b) = (page(), page());
+        let mut pair = Pair::default();
+        put(&a, 1, [1, 0, 0, 1]);
+        put(&a, 2, [29, 1, 0, 0]);
+        put(&b, 1, [2, 0, 0, 2]);
+        assert_eq!(pair.read([&a, &b]), Read::Event([1, 1, 1 << 32, 0]));
+        assert_eq!(pair.read([&a, &b]), Read::Event([1, 2, 3 << 32, 0]));
+        assert_eq!(pair.read([&a, &b]), Read::Event([2, 29 | 1 << 32, 0, 0]));
+        a.head.store(0, Ordering::Release);
+        assert_eq!(pair.read([&a, &b]), Read::Event([1, 0, 2 << 32, 0]));
+        assert_eq!(pair.read([&a, &b]), Read::Event([2, 29, 0, 0]));
+        put(&b, 1, [0, 0, 0, 0]);
+        assert_eq!(pair.read([&a, &b]), Read::Event([1, 0, 0, 0]));
     }
 
     #[test]

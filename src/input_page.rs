@@ -9,14 +9,28 @@ use mochios_mdriver_protocol::control::{
     MDRIVER_CONTROL_STATUS_BAD_STATE, MDRIVER_CONTROL_STATUS_END,
     MDRIVER_CONTROL_STATUS_OK, MDRIVER_CONTROL_STATUS_UNSUPPORTED_OPERATION,
 };
-use mochios_mdriver_protocol::input::{Page, Read};
+use mochios_mdriver_protocol::input::{Page, Pair, Read};
 use spin::mutex::Mutex;
 
 static BACKEND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const DESCRIBE: u64 = 0x4541_0127;
 
 // 起動時に一度だけ登録し、device.input の権限確認後に読み取り位置を進める。
-static CHANNEL: Mutex<Option<(&'static Page, u64)>> = Mutex::new(None);
+static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
+
+enum Channel {
+    Single(&'static Page, u64),
+    Dual([&'static Page; 2], Pair),
+}
+
+impl Channel {
+    fn read(&mut self) -> Read {
+        match self {
+            Self::Single(page, cursor) => page.read(cursor),
+            Self::Dual(pages, pair) => pair.read(*pages),
+        }
+    }
+}
 
 pub fn attach(info: &DomainBootInfo) -> bool {
     let address = unsafe { invoke_raw(info.hypervisor_backend, DESCRIBE, 0, 0, 0) };
@@ -24,7 +38,7 @@ pub fn attach(info: &DomainBootInfo) -> bool {
         BACKEND.store(info.hypervisor_backend, core::sync::atomic::Ordering::Release);
         return true;
     }
-    if !valid_page(info, address) {
+    if !valid_page(info, address, 0) {
         return false;
     }
 
@@ -35,14 +49,24 @@ pub fn attach(info: &DomainBootInfo) -> bool {
 
     // mBoot がこのページを恒等配置し、System 停止まで読み取り専用に維持する。
     let page = unsafe { &*(address as *const Page) };
-    *channel = Some((page, 0));
+    // 旧 mBoot は 2 枚目の問い合わせを拒否する。未承認のアドレスは使わない。
+    let second = unsafe { invoke_raw(info.hypervisor_backend, DESCRIBE, 1, 0, 0) };
+    let input = match second {
+        HYPERCALL_UNSUPPORTED | HYPERCALL_INVALID_ARGUMENT => Channel::Single(page, 0),
+        other if valid_page(info, other, 1) => {
+            let peer = unsafe { &*(other as *const Page) };
+            Channel::Dual([page, peer], Pair::default())
+        }
+        _ => return false,
+    };
+    *channel = Some(input);
     true
 }
 
-fn valid_page(info: &DomainBootInfo, address: u64) -> bool {
+fn valid_page(info: &DomainBootInfo, address: u64, slot: u64) -> bool {
     const BYTES: u64 = core::mem::size_of::<Page>() as u64;
 
-    // 共有画面の直後に 1 ページだけ割り当てる。起動時の恒等配置は先頭 1 GiB。
+    // 共有画面の直後に送信元ごとに 1 ページを割り当てる。起動時の恒等配置は先頭 1 GiB。
     let Some(end) = address.checked_add(BYTES) else {
         return false;
     };
@@ -50,11 +74,12 @@ fn valid_page(info: &DomainBootInfo, address: u64) -> bool {
         return false;
     };
 
-    info.feature_flags & DOMAIN_FEATURE_FRAMEBUFFER != 0
+    slot < 2
+        && info.feature_flags & DOMAIN_FEATURE_FRAMEBUFFER != 0
         && info.framebuffer_size != 0
         && info.framebuffer_addr == info.device_window_start
         && info.framebuffer_addr.checked_add(info.framebuffer_size)
-            .and_then(|end| end.checked_add(4095)).map(|end| end & !4095) == Some(address)
+            .and_then(|end| end.checked_add(4095)).and_then(|end| (end & !4095).checked_add(slot * BYTES)) == Some(address)
         && address >= info.memory_size
         && address & (BYTES - 1) == 0
         && end <= limit
@@ -95,7 +120,7 @@ fn poll_console(backend: u32) -> Option<Read> {
 
 pub fn read() -> DeviceControlResponse {
     let mut channel = CHANNEL.lock();
-    let (status, values) = match channel.as_mut().map(|(page, cursor)| page.read(cursor))
+    let (status, values) = match channel.as_mut().map(Channel::read)
         .or_else(|| poll_console(BACKEND.load(core::sync::atomic::Ordering::Acquire))) {
         None => (MDRIVER_CONTROL_STATUS_UNSUPPORTED_OPERATION, [0; 4]),
         Some(Read::Empty) => (MDRIVER_CONTROL_STATUS_END, [0; 4]),
