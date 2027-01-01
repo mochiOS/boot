@@ -12,6 +12,7 @@ use mochios_mdriver_protocol::control::{
 use mochios_mdriver_protocol::input::{Page, Read};
 use spin::mutex::Mutex;
 
+static BACKEND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const DESCRIBE: u64 = 0x4541_0127;
 
 // 起動時に一度だけ登録し、device.input の権限確認後に読み取り位置を進める。
@@ -20,6 +21,7 @@ static CHANNEL: Mutex<Option<(&'static Page, u64)>> = Mutex::new(None);
 pub fn attach(info: &DomainBootInfo) -> bool {
     let address = unsafe { invoke_raw(info.hypervisor_backend, DESCRIBE, 0, 0, 0) };
     if matches!(address, HYPERCALL_UNSUPPORTED | HYPERCALL_INVALID_ARGUMENT) {
+        BACKEND.store(info.hypervisor_backend, core::sync::atomic::Ordering::Release);
         return true;
     }
     if !valid_page(info, address) {
@@ -62,9 +64,38 @@ pub fn attached() -> bool {
     CHANNEL.lock().is_some()
 }
 
+// The host returns one bounded record, never a controller handle. Only
+// device.input consumers can reach this ordinary (non-consent) event path.
+fn poll_console(backend: u32) -> Option<Read> {
+    let raw = unsafe { invoke_raw(backend, 0x4541_0172, 0, 0, 0) };
+    match raw {
+        HYPERCALL_UNSUPPORTED | HYPERCALL_INVALID_ARGUMENT => None,
+        0 => Some(Read::Empty),
+        _ if raw & 255 == 1 && raw >> 32 == 0 => {
+            let flags = (raw >> 8) as u8;
+            let x = (raw >> 16) as u8 as i32 - i32::from(flags & 16 != 0) * 256;
+            let y = i32::from(flags & 32 != 0) * 256 - (raw >> 24) as u8 as i32;
+            Some(Read::Event([1, x as u32 as u64 | ((y as u32 as u64) << 32), u64::from(flags & 7) << 32, 0]))
+        }
+        _ if raw & 255 == 2 && raw >> 17 == 0 => {
+            let scan = (raw >> 8) as u8;
+            let code = if raw >> 16 == 0 { scan & 127 } else {
+                match scan & 127 {
+                    0x1d => 97, 0x38 => 100, 0x47 => 102, 0x48 => 103, 0x49 => 104,
+                    0x4b => 105, 0x4d => 106, 0x4f => 107, 0x50 => 108, 0x51 => 109,
+                    0x52 => 110, 0x53 => 111, _ => return Some(Read::Empty),
+                }
+            };
+            Some(Read::Event([2, u64::from(code) | (u64::from(scan & 128 == 0) << 32), 0, 0]))
+        }
+        _ => Some(Read::Lost),
+    }
+}
+
 pub fn read() -> DeviceControlResponse {
     let mut channel = CHANNEL.lock();
-    let (status, values) = match channel.as_mut().map(|(page, cursor)| page.read(cursor)) {
+    let (status, values) = match channel.as_mut().map(|(page, cursor)| page.read(cursor))
+        .or_else(|| poll_console(BACKEND.load(core::sync::atomic::Ordering::Acquire))) {
         None => (MDRIVER_CONTROL_STATUS_UNSUPPORTED_OPERATION, [0; 4]),
         Some(Read::Empty) => (MDRIVER_CONTROL_STATUS_END, [0; 4]),
         Some(Read::Lost) => (MDRIVER_CONTROL_STATUS_BAD_STATE, [0; 4]),
