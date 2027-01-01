@@ -53,7 +53,8 @@ fn valid_page(info: &DomainBootInfo, address: u64) -> bool {
     info.feature_flags & DOMAIN_FEATURE_FRAMEBUFFER != 0
         && info.framebuffer_size != 0
         && info.framebuffer_addr == info.device_window_start
-        && info.framebuffer_addr.checked_add(info.framebuffer_size) == Some(address)
+        && info.framebuffer_addr.checked_add(info.framebuffer_size)
+            .and_then(|end| end.checked_add(4095)).map(|end| end & !4095) == Some(address)
         && address >= info.memory_size
         && address & (BYTES - 1) == 0
         && end <= limit
