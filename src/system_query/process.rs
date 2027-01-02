@@ -11,6 +11,10 @@ const CONTROL: u8 = 19;
 #[cfg(feature = "system-process-control")]
 const TERMINATE: &[u8] = b"::ea::core::process_terminate";
 
+#[cfg(all(feature = "system-linux-application", any(feature = "system-process-test", feature = "system-process-control")))]
+compile_error!("Linux application startup cannot use the native process probe");
+
+#[cfg(not(feature = "system-linux-application"))]
 fn initial_entry() -> u64 {
     if cfg!(feature = "system-process-share") {
         0x35000
@@ -36,9 +40,19 @@ fn start(channel: Channel, serial: u8, args: &Body) -> bool {
 
 pub(super) fn run(channel: Channel) -> bool {
     // 親、署名済みの VM 構成、初期コード。アプリの保存領域には触れない。
-    let process = Body::new(&[0x83]).reference(1, 1).operation(b"bootstrap").reference(15, channel.epoch());
-    let entry = initial_entry();
-    let thread = Body::new(&[0x83]).reference(CHILD, channel.epoch()).number(entry).reference(18, channel.epoch());
+    let image: &[u8] = if cfg!(feature = "system-linux-application") {
+        b"linux-application"
+    } else {
+        b"bootstrap"
+    };
+    let process = Body::new(&[0x83]).reference(1, 1).operation(image).reference(15, channel.epoch());
+    let thread = Body::new(&[0x83]).reference(CHILD, channel.epoch());
+    // Linux の実行位置は検証済み ELF に従い、System から物理アドレスを渡さない。
+    #[cfg(feature = "system-linux-application")]
+    let thread = thread.operation(b"pvh");
+    #[cfg(not(feature = "system-linux-application"))]
+    let thread = thread.number(initial_entry());
+    let thread = thread.reference(18, channel.epoch());
 
     #[cfg(feature = "system-process-test")]
     if !check_limits(channel, &process, &thread) {
